@@ -138,30 +138,27 @@ class WorkoutStep(BaseModel):
     positive duration is required — use the friendly ``duration`` string
     (``"15m"``, ``"90s"``, ``"1:30"``) or a plain number of minutes, or
     ``duration_sec`` (whole seconds, the form steps are read back in).
-    Intervals are written out step by step; the optional targets are an HR
-    zone and a pace.
+    Intervals are written out step by step; the intensity target is an HR
+    zone (required on every non-rest run step).
     """
 
     kind: str = "steady"
     label: str | None = None
     duration: str | float | None = None
     duration_sec: float | None = None
-    intensity: str | None = None
     target_hr_zone: str | None = None
-    target_pace_min_km: float | None = None
-    notes: str | None = None
 
 
 class TrainingWorkout(BaseModel):
-    """A planned workout (full create/replace body)."""
+    """A planned workout (full create body). Its minutes are its steps'
+    total; ``distance_km`` is for non-run workouts only (a run's distance is
+    estimated from its steps)."""
 
     planned_date: str
     activity_type: str
     title: str | None = None
     description: str | None = None
-    duration_min: int | None = None
     distance_km: float | None = None
-    intensity: str | None = None
     target_hr_zone: str | None = None
     steps: list[WorkoutStep] | None = None
     status: str | None = None
@@ -174,9 +171,7 @@ class TrainingWorkoutPatch(BaseModel):
     activity_type: str | None = None
     title: str | None = None
     description: str | None = None
-    duration_min: int | None = None
     distance_km: float | None = None
-    intensity: str | None = None
     target_hr_zone: str | None = None
     steps: list[WorkoutStep] | None = None
     status: str | None = None
@@ -677,7 +672,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         """The user's synced activities in an inclusive date range.
 
         Lightweight read for the Training Plan tab's weekly progress (actual
-        mileage vs the week target). Returns activity_id, start_date,
+        minutes vs the week target). Returns activity_id, start_date,
         activity_type, distance_km and duration_hours.
         """
         from datetime import date as _date

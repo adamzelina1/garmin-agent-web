@@ -316,11 +316,8 @@ def is_hr_target(text: Any) -> bool:
 
 
 def _step_pace(step: dict[str, Any], paces: dict[str, Any] | None) -> float | None:
-    """A step's pace: its explicit pace, else its HR zone's learned pace
-    (a zone range like 'Z1-Z2' averages the zones)."""
-    pace = step.get("target_pace_min_km")
-    if pace:
-        return float(pace)
+    """A step's pace: its HR zone's learned pace (a zone range like 'Z1-Z2'
+    averages the zones)."""
     if not paces:
         return None
     zones = [
@@ -344,9 +341,10 @@ def estimate_run_km(
 ) -> float | None:
     """Distance of a planned run from its steps: sum of time / pace.
 
-    Each step is priced by its own pace or HR zone (validation guarantees one
-    on every non-rest run step); ``rest`` steps cover no distance. None when a
-    step can't be priced, i.e. no zone paces are stored yet.
+    Each step is priced at its HR zone's learned pace (validation guarantees
+    a zone on every non-rest run step); ``rest`` steps cover no distance. None
+    when a step can't be priced: no zone paces stored yet, or none learned for
+    that step's zone.
     """
     km = 0.0
     for step in steps:
@@ -361,8 +359,9 @@ def estimate_run_km(
 
 def reprice_planned_runs(conn: Any, user_id: int) -> int:
     """Re-estimate ``distance_km`` of every still-planned run from its steps
-    at the current zone paces, so the km follow the paces as they change.
-    Completed and skipped runs keep the estimate they were planned with.
+    at the current zone paces, so the km follow the paces as they change (NULL
+    while a step can't be priced). Completed and skipped runs keep the
+    estimate they were planned with.
     ``conn`` must be RLS-bound to the user; the caller commits. Returns the
     number of runs whose estimate changed."""
     paces = read_zone_paces(conn)
@@ -377,7 +376,7 @@ def reprice_planned_runs(conn: Any, user_id: int) -> int:
     updates = []
     for r in rows:
         km = estimate_run_km(json.loads(r["steps"]), paces)
-        if km is not None and km != r["distance_km"]:
+        if km != r["distance_km"]:
             updates.append((km, user_id, r["id"]))
     if updates:
         conn.cursor().executemany(

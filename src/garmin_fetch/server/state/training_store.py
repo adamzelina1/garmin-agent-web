@@ -220,15 +220,14 @@ class TrainingStore:
             conn.execute(
                 "INSERT INTO training_workout (id, user_id, planned_date, "
                 "activity_type, title, description, duration_min, distance_km, "
-                "intensity, target_hr_zone, steps, status, completed_activity_id, "
+                "target_hr_zone, steps, status, completed_activity_id, "
                 "created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, "
-                "%s, %s, %s, %s, %s, %s, %s)",
+                "%s, %s, %s, %s, %s, %s)",
                 (
                     w.get("id"), user_id, w.get("planned_date"),
                     w.get("activity_type"), w.get("title"),
                     w.get("description"), w.get("duration_min"),
-                    w.get("distance_km"), w.get("intensity"),
-                    w.get("target_hr_zone"), w.get("steps"), w.get("status"),
+                    w.get("distance_km"), w.get("target_hr_zone"), w.get("steps"), w.get("status"),
                     w.get("completed_activity_id"),
                     w.get("created_at"), w.get("updated_at"),
                 ),

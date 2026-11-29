@@ -549,7 +549,7 @@
   .steps-head { display:flex; justify-content:space-between; align-items:center; margin:14px 0 6px; }
   .steps-head button { padding:4px 10px; font-size:12px; }
   #pm-steps { display:flex; flex-direction:column; gap:5px; }
-  .step-row { display:grid; grid-template-columns:92px 1fr 52px 48px 42px 90px 64px 60px 22px;
+  .step-row { display:grid; grid-template-columns:92px 1fr 52px 48px 60px 22px;
               gap:5px; align-items:center; }
   .step-row input, .step-row select { padding:5px 6px; font-size:12px; min-width:0; }
   .step-row .step-del { background:none; border:none; color:var(--err); cursor:pointer; font-size:15px;
@@ -875,30 +875,14 @@
           </select>
         </div>
         <div>
-          <label>Intensity</label>
-          <select id="pm-intensity">
-            <option value="">—</option>
-            <option value="easy">Easy</option>
-            <option value="moderate">Moderate</option>
-            <option value="hard">Hard</option>
-            <option value="race_pace">Race pace</option>
-          </select>
-        </div>
-      </div>
-      <label>Title</label>
-      <input type="text" id="pm-title" placeholder="e.g. Easy 5K" autocomplete="off">
-      <label>Description</label>
-      <textarea id="pm-description" rows="3" placeholder="Warm-up, main set, cool-down…"></textarea>
-      <div class="row">
-        <div>
-          <label title="Computed from the steps when the workout has any">Duration (min) · from steps</label>
-          <input type="number" id="pm-duration" min="0" placeholder="30">
-        </div>
-        <div>
-          <label title="Runs: always estimated from the steps at your zone paces (anything typed here is replaced)">Distance (km)</label>
+          <label title="Runs: estimated from the steps at your zone paces">Distance (km)</label>
           <input type="number" id="pm-distance" min="0" step="any" placeholder="5.0">
         </div>
       </div>
+      <label>Title</label>
+      <input type="text" id="pm-title" placeholder="e.g. Easy 60 min" autocomplete="off">
+      <label>Description</label>
+      <textarea id="pm-description" rows="3" placeholder="Warm-up, main set, cool-down…"></textarea>
       <div class="row">
         <div>
           <label title="The session's headline zone, shown on its card; each step carries its own">Target HR zone</label>
@@ -1445,7 +1429,7 @@ function buildPlanTable(box, workouts) {
   const tbl = document.createElement("table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  for (const h of ["Date", "Activity", "Title", "Intensity", "Duration", "Distance", "Done"]) {
+  for (const h of ["Date", "Activity", "Title", "Duration", "Distance", "Done"]) {
     const th = document.createElement("th");
     th.textContent = h;
     hr.appendChild(th);
@@ -1459,7 +1443,6 @@ function buildPlanTable(box, workouts) {
     tr.appendChild(mk(w.planned_date));
     tr.appendChild(mk(w.activity_type));
     tr.appendChild(mk(w.title || ""));
-    tr.appendChild(mk(w.intensity || ""));
     tr.appendChild(mk(w.duration_min != null ? w.duration_min + " min" : ""));
     tr.appendChild(mk(w.distance_km != null
       ? (w.activity_type === "run" ? "~" : "") + Number(w.distance_km) + " km" : ""));
@@ -2227,7 +2210,8 @@ function renderWeeklyProgressInto(host, goal) {
   const week = tgt.week;
   // All numbers come from the server's coverage: actual = synced activities
   // of the goal's sport, scheduled = planned workouts, target = the week's
-  // target. Volume is planned in minutes; km is only an estimate.
+  // target. Volume is planned in minutes; planned km is only an estimate,
+  // actual km is what the synced runs covered.
   const cov = tgt.coverage || {};
   const rounded = (n) => Math.round(n * 10) / 10;
   const target = cov.target_min != null ? Number(cov.target_min) : week.duration_min;
@@ -2235,7 +2219,7 @@ function renderWeeklyProgressInto(host, goal) {
   const total = target || Number(cov.scheduled_min || 0);
   const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
 
-  // The week at a glance: target, estimated km, change vs the last build week, deload.
+  // The week at a glance: target, planned (estimated) km, change vs the last build week, deload.
   const stats = document.createElement("div");
   stats.className = "wp-stats";
   const stat = (strong, rest, cls) => {
@@ -2248,7 +2232,7 @@ function renderWeeklyProgressInto(host, goal) {
     stats.appendChild(el);
   };
   if (target != null) stat(String(target), " min this week");
-  if (cov.est_km) stat("~" + rounded(cov.est_km), " km");
+  if (cov.est_km) stat("~" + rounded(cov.est_km), " km planned");
   if (cov.change_pct != null) stat(fmtChangePct(cov.change_pct), " vs last build week");
   if (cov.deload) stat("Deload", "", "tag");
   host.appendChild(stats);
@@ -2263,6 +2247,13 @@ function renderWeeklyProgressInto(host, goal) {
   doneB.textContent = Math.round(done);
   label.appendChild(doneB);
   label.appendChild(document.createTextNode(" of " + (total || "–") + " min done"));
+  if (cov.actual_km) {
+    label.appendChild(document.createTextNode(" · "));
+    const kmB = document.createElement("b");
+    kmB.textContent = rounded(cov.actual_km);
+    label.appendChild(kmB);
+    label.appendChild(document.createTextNode(" km run"));
+  }
   barRow.appendChild(label);
   const track = document.createElement("span");
   track.className = "wp-track";
@@ -2658,8 +2649,6 @@ function workoutMeta(w) {
     const est = w.activity_type === "run" ? "~" : "";
     parts.push({ v: est + String(Number(w.distance_km)), u: "km" });
   }
-  // The HR zone already says how hard; intensity only fills in.
-  if (w.intensity && !w.target_hr_zone) parts.push({ v: String(w.intensity).replace(/_/g, " "), u: "" });
   return parts;
 }
 
@@ -2719,11 +2708,7 @@ function stepName(s) {
 }
 
 function stepTargetsText(s) {
-  const bits = [];
-  if (s.intensity) bits.push(String(s.intensity).replace(/_/g, " "));
-  if (s.target_pace_min_km != null) bits.push(fmtPace(s.target_pace_min_km));
-  if (s.target_hr_zone) bits.push(fmtHrZone(s.target_hr_zone));
-  return bits.filter(Boolean).join(" · ");
+  return s.target_hr_zone ? fmtHrZone(s.target_hr_zone) || "" : "";
 }
 
 // Shared split list used by the workout hover tip and Today's Briefing. Renders
@@ -2814,9 +2799,9 @@ function workoutCompareNode(w) {
   const aDist = Number(a.distance_km) > 0 ? Number(a.distance_km) : null;
   const pDur = Number(w.duration_min) > 0 ? Number(w.duration_min) : null;
   const aDur = Number(a.duration_min) > 0 ? Number(a.duration_min) : null;
-  let pct = null;
-  if (pDist && aDist) pct = Math.round((aDist / pDist - 1) * 100);
-  else if (pDur && aDur) pct = Math.round((aDur / pDur - 1) * 100);
+  // Minutes are the plan; a run's planned km is only an estimate, so the
+  // verdict is always actual vs planned duration.
+  const pct = pDur && aDur ? Math.round((aDur / pDur - 1) * 100) : null;
   const head = document.createElement("div");
   head.className = "pcmp-head";
   const type = document.createElement("span");
@@ -2826,13 +2811,13 @@ function workoutCompareNode(w) {
     const diff = document.createElement("span");
     diff.className = "pcmp-diff" + (Math.abs(pct) > 10 ? " off" : "");
     diff.textContent = pct === 0 ? "on plan" : (pct > 0 ? "+" : "−") + Math.abs(pct) + "%";
-    diff.title = "Actual vs planned " + (pDist && aDist ? "distance" : "duration");
+    diff.title = "Actual vs planned duration";
     head.appendChild(diff);
   }
   box.appendChild(head);
   const lines = [
-    compareLine(pDist, aDist != null ? aDist.toFixed(1) : null, "km"),
     compareLine(pDur, aDur, "min"),
+    compareLine(pDist, aDist != null ? aDist.toFixed(1) : null, "km"),
   ];
   if (a.avg_hr != null) lines.push(compareLine(null, Math.round(a.avg_hr), "bpm"));
   for (const l of lines) if (l) box.appendChild(l);
@@ -3023,7 +3008,7 @@ function installDayDrop(day) {
 
 // ---- Structured-workout step editor ----------------------------------------
 // Each `.step-row` is one interval; `collectSteps` reads the rows back into the
-// API's step shape (duration in seconds, targets optional) and `updateStepsTotal`
+// API's step shape (duration in seconds, an HR zone per step) and `updateStepsTotal`
 // keeps the running total in sync. Every workout needs at least one step
 // (enforced server-side too), so a new workout starts with one.
 
@@ -3060,18 +3045,6 @@ function addStepRow(step) {
   stepInput(row, "st-min", "number", "min", sec != null ? Math.floor(sec / 60) : "");
   stepInput(row, "st-sec", "number", "sec", sec != null ? sec % 60 : "");
 
-  const intensity = document.createElement("select");
-  intensity.className = "st-intensity";
-  for (const [value, label] of [["", "—"], ["easy", "Easy"], ["moderate", "Moderate"], ["hard", "Hard"], ["race_pace", "Race pace"]]) {
-    const o = document.createElement("option");
-    o.value = value; o.textContent = label;
-    intensity.appendChild(o);
-  }
-  intensity.value = s.intensity || "";
-  intensity.addEventListener("change", updateStepsTotal);
-  row.appendChild(intensity);
-
-  stepInput(row, "st-pace", "number", "pace", s.target_pace_min_km != null ? s.target_pace_min_km : "");
   stepInput(row, "st-hr", "text", "HR", s.target_hr_zone || "");
 
   const del = document.createElement("button");
@@ -3102,8 +3075,6 @@ function collectSteps() {
     if (duration_sec <= 0) return;
     const step = { kind: val(".st-kind") || "steady", duration_sec };
     const label = val(".st-label"); if (label) step.label = label;
-    const intensity = val(".st-intensity"); if (intensity) step.intensity = intensity;
-    const pace = val(".st-pace"); if (pace !== "") step.target_pace_min_km = Number(pace);
     const hr = val(".st-hr"); if (hr) step.target_hr_zone = hr;
     out.push(step);
   });
@@ -3125,11 +3096,10 @@ function openPlanModal(workout, date) {
   planEditId = workout ? workout.id : null;
   $("pm-date").value = workout ? workout.planned_date : date;
   $("pm-type").value = workout ? workout.activity_type : "run";
-  $("pm-intensity").value = workout ? (workout.intensity || "") : "";
   $("pm-title").value = workout ? (workout.title || "") : "";
   $("pm-description").value = workout ? (workout.description || "") : "";
-  $("pm-duration").value = workout && workout.duration_min != null ? workout.duration_min : "";
   $("pm-distance").value = workout && workout.distance_km != null ? workout.distance_km : "";
+  syncDistanceField();
   $("pm-hrzone").value = workout ? (workout.target_hr_zone || "") : "";
   $("pm-status").value = workout ? workout.status : "planned";
   renderStepEditor(workout ? workout.steps : null);
@@ -3143,6 +3113,15 @@ function openPlanModal(workout, date) {
 
 function closePlanModal() { $("plan-modal").classList.add("hidden"); }
 
+// A run's distance is estimated from its steps, so the field is read-only for
+// runs and only typed for other sports.
+function syncDistanceField() {
+  const run = $("pm-type").value === "run";
+  const el = $("pm-distance");
+  el.disabled = run;
+  el.placeholder = run ? "from steps" : "5.0";
+}
+
 async function savePlan() {
   setErr($("plan-modal-error"), "");
   const num = (id) => { const v = $(id).value; return v === "" ? null : Number(v); };
@@ -3151,13 +3130,13 @@ async function savePlan() {
     activity_type: $("pm-type").value,
     title: $("pm-title").value,
     description: $("pm-description").value,
-    duration_min: num("pm-duration"),
-    distance_km: num("pm-distance"),
-    intensity: $("pm-intensity").value,
     target_hr_zone: $("pm-hrzone").value,
     steps: collectSteps(),
     status: $("pm-status").value,
   };
+  // A run's km is always the server's estimate from the steps; only other
+  // sports carry a typed distance.
+  if (body.activity_type !== "run") body.distance_km = num("pm-distance");
   if (!body.planned_date) { setErr($("plan-modal-error"), "pick a date"); return; }
   if (!body.steps.length) {
     setErr($("plan-modal-error"), "add at least one step with a duration");
@@ -4139,6 +4118,7 @@ $("plan-view-week").addEventListener("click", () => setPlanView("week"));
 $("plan-view-list").addEventListener("click", () => setPlanView("list"));
 $("btn-edit-goal").addEventListener("click", openGoalModal);
 $("pm-save").addEventListener("click", savePlan);
+$("pm-type").addEventListener("change", syncDistanceField);
 $("pm-add-step").addEventListener("click", () => addStepRow(null));
 $("pm-cancel").addEventListener("click", closePlanModal);
 $("pm-delete").addEventListener("click", deletePlan);

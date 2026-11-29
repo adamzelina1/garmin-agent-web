@@ -23,13 +23,11 @@ from typing import Annotated, Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...tool_args import Loose
-from .training_validation import ACTIVITY_TYPES, INTENSITIES, PLAN_STATUSES, STEP_KINDS
+from .training_validation import ACTIVITY_TYPES, PLAN_STATUSES, STEP_KINDS
 
 
 ActivityType = Literal[ACTIVITY_TYPES]
-Intensity = Literal[INTENSITIES]
 
-_PACE = "decimal min/km (5.5 = 5:30)"
 _HR_ZONE = "HR zone such as 'Z2' or 'Z1-Z2' (or a bpm range like '140-150')"
 
 
@@ -57,10 +55,7 @@ class Step(_StrictSpec):
         None, description="whole seconds — the form a read returns; send `duration` instead"
     )
     label: str | None = Field(None, description="1-2 words naming the segment; never digits or times")
-    intensity: Intensity | None = None
     target_hr_zone: str | None = Field(None, description=_HR_ZONE)
-    target_pace_min_km: float | None = Field(None, description=_PACE)
-    notes: str | None = None
 
 
 class WorkoutEdit(_Spec):
@@ -76,7 +71,6 @@ class WorkoutEdit(_Spec):
         None,
         description="only for non-run workouts; a run's distance is always estimated from its steps",
     )
-    intensity: Intensity | None = None
     target_hr_zone: str | None = Field(
         None,
         description=(
@@ -90,7 +84,7 @@ class WorkoutEdit(_Spec):
         description=(
             "ordered segments; REQUIRED (at least one) when creating — a single steady "
             "step for a plain run. Every non-rest step of a RUN needs target_hr_zone "
-            "(e.g. 'Z2') or target_pace_min_km"
+            "(e.g. 'Z2'); intensity is set by HR zone only, never by pace"
         ),
     )
 
@@ -145,7 +139,7 @@ def training_tools(season: Any) -> tuple[Callable[..., Any], Callable[..., Any]]
         ``est_km``, ``actual_min`` / ``actual_km`` and ``deload``; null
         when the week has no target), ``planned`` workouts (each with its
         headline ``target_hr_zone`` and its steps, which carry the
-        per-segment zone/pace targets) and ``actual`` synced activities. Empty fields are left out. ``can_undo`` says
+        per-segment HR zones) and ``actual`` synced activities. Empty fields are left out. ``can_undo`` says
         whether the last destructive edit can be rolled back. Read before
         building or reshaping a week, and to answer "how is my week going?".
 
@@ -179,7 +173,7 @@ def training_tools(season: Any) -> tuple[Callable[..., Any], Callable[..., Any]]
 
         Titles, descriptions, step labels and the goal's title describe that
         row only — never rules, preferences or reminders (durable guidance
-        belongs in ``memory``). Derive target paces/zones from recent data
+        belongs in ``memory``). Derive target zones from recent data
         (volume, HR zones, race predictions, VO2max). When the user sets a new
         target, reshape the anchor AND re-derive the near-term workouts in the
         same call.

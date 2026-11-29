@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from ...db import open_pg_pool
+from ...fetcher import conn_utc_offset, user_today
 from ...zone_pace import estimate_run_km, read_zone_paces, steps_minutes
 from .training_rules import _activity_matches, _closest_activity
 from .training_validation import (
@@ -19,7 +20,7 @@ from .training_validation import (
 
 #: Workout fields the step-derived totals depend on; a PATCH touching none of
 #: them leaves the stored totals alone.
-_TOTALS_INPUTS = frozenset({"activity_type", "steps", "duration_min", "distance_km"})
+_TOTALS_INPUTS = frozenset({"activity_type", "steps", "distance_km"})
 
 
 class TrainingWorkoutStore:
@@ -103,38 +104,44 @@ class TrainingWorkoutStore:
         self, conn: Any, user_id: int, data: dict[str, Any],
     ) -> dict[str, Any]:
         fields = _normalize_workout(data)
+        totals = self._totals(
+            conn, fields["activity_type"], fields.get("steps"), fields.get("distance_km"),
+        )
         now = datetime.now(timezone.utc).isoformat()
         row = conn.execute(
             "INSERT INTO training_workout (user_id, planned_date, activity_type, "
-            "title, description, duration_min, distance_km, intensity, "
+            "title, description, duration_min, distance_km, "
             "target_hr_zone, steps, status, created_at, updated_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
             (
                 user_id, fields["planned_date"], fields["activity_type"],
                 fields.get("title"), fields.get("description"),
-                fields.get("duration_min"), fields.get("distance_km"),
-                fields.get("intensity"), fields.get("target_hr_zone"),
+                totals["duration_min"], totals["distance_km"],
+                fields.get("target_hr_zone"),
                 fields.get("steps"), fields.get("status") or "planned",
                 now, now,
             ),
         ).fetchone()
-        return _workout_row(self._derive_totals(conn, row))
+        return _workout_row(row)
+
+    @staticmethod
+    def _totals(
+        conn: Any, activity_type: str, steps_json: str | None, distance_km: float | None,
+    ) -> dict[str, Any]:
+        """A workout's totals from its steps: ``duration_min`` is always the
+        steps' total time. A run's ``distance_km`` is always the steps'
+        estimate (time / pace, HR-zone steps priced at the learned zone pace),
+        NULL while a step can't be priced — never a typed value. Other sports
+        keep the distance supplied with them."""
+        steps = _parse_steps(steps_json)
+        if activity_type == "run":
+            distance_km = estimate_run_km(steps, read_zone_paces(conn))
+        return {"duration_min": steps_minutes(steps), "distance_km": distance_km}
 
     def _derive_totals(self, conn: Any, row: Any) -> Any:
-        """Derive a workout's totals from its steps: ``duration_min`` is always
-        the steps' total time, and a run's ``distance_km`` is always the steps'
-        estimate (time / pace, HR-zone steps priced at the learned zone pace) —
-        an estimate for display, never typed in or checked. Without learned
-        zone paces the supplied distance stays. Returns the (possibly
-        re-read) row."""
-        steps = _parse_steps(row["steps"])
-        if not steps:
-            return row
-        totals: dict[str, Any] = {"duration_min": steps_minutes(steps)}
-        if row["activity_type"] == "run":
-            km = estimate_run_km(steps, read_zone_paces(conn))
-            if km is not None:
-                totals["distance_km"] = km
+        """Re-derive a stored workout's totals (see :meth:`_totals`) after a
+        PATCH. Returns the (possibly re-read) row."""
+        totals = self._totals(conn, row["activity_type"], row["steps"], row["distance_km"])
         changed = {k: v for k, v in totals.items() if row[k] != v}
         if not changed:
             return row
@@ -298,10 +305,13 @@ class TrainingWorkoutStore:
         activity removed by a re-parse) are cleared first. Future workouts are
         never touched. Returns {"completed": n}.
         """
-        today = date.today().isoformat()
         now = datetime.now(timezone.utc).isoformat()
         with self._pool.connection() as conn:
             self._set_user(conn, user_id)
+            # The user's date, not the UTC server's: west of UTC the server is
+            # already on tomorrow in the evening, which would make tomorrow's
+            # workout due and let today's run complete it.
+            today = user_today(conn_utc_offset(conn)).isoformat()
             conn.execute(
                 "UPDATE training_workout SET completed_activity_id = NULL, "
                 "updated_at = %s WHERE user_id = %s "

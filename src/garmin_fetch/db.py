@@ -302,7 +302,6 @@ CREATE TABLE IF NOT EXISTS training_workout (
     description TEXT,
     duration_min INTEGER,
     distance_km DOUBLE PRECISION,
-    intensity TEXT,
     target_hr_zone TEXT,
     steps TEXT,
     status TEXT,

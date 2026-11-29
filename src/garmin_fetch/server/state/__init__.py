@@ -18,13 +18,13 @@ from .training_rules import (
 )
 from .training_store import TrainingSeason, TrainingStore
 from .training_validation import (
-    ACTIVITY_TYPES, INTENSITIES, PLAN_STATUSES, STEP_KINDS,
+    ACTIVITY_TYPES, PLAN_STATUSES, STEP_KINDS,
 )
 from .training_workouts import TrainingWorkoutStore
 from .user_state import PgMemory, PgPrinciples, UserState
 
 __all__ = [
-    "ACTIVITY_TYPES", "GARMIN_TYPE_MAP", "INTENSITIES", "PLAN_STATUSES",
+    "ACTIVITY_TYPES", "GARMIN_TYPE_MAP", "PLAN_STATUSES",
     "PgMemory", "PgPrinciples", "STEP_KINDS", "TrainingAnchorStore",
     "TrainingSeason", "TrainingStore", "TrainingWorkoutStore", "UserState",
     "goal_activities", "goal_workouts",

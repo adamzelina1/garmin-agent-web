@@ -89,7 +89,8 @@ def _coverage_entry(
     ``target_min`` is the week's ``duration_min``; ``delta_min`` is
     scheduled minus target; ``change_pct`` is the target vs the last build
     week before it (see :func:`_change_pct`). ``est_km`` (the planned runs' estimated
-    km) and ``actual_km`` are for display only — km is never a target.
+    km) and ``actual_km`` (the synced runs' km) are for display only — km is
+    never a target.
     Zero km/actuals (an unbuilt or future week) are None. ``km``/``mins``
     are the pre-summed planned totals and ``actual_km``/``actual_min`` the
     synced-activity totals, so callers can batch the SUMs.

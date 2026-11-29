@@ -13,6 +13,7 @@ from .training_validation import (
     _week_row,
 )
 from .training_rules import (
+    _activity_matches,
     _change_pct,
     _coverage_entry,
     _first_monday,
@@ -193,7 +194,9 @@ class TrainingAnchorStore:
         """Planned and actual km/min per Mon..Sun week (keyed by Monday).
 
         Two queries for the whole window, never one per week. Both count only
-        the goal's sport (:func:`goal_workouts` / :func:`goal_activities`).
+        the goal's sport (:func:`goal_workouts` / :func:`goal_activities`), and
+        the km only runs: a run's planned km is an estimate from its steps, and
+        adding ride or swim km to it would mean nothing.
         """
         lo, hi = start.isoformat(), end.isoformat()
         with self._pool.connection() as conn:
@@ -214,13 +217,15 @@ class TrainingAnchorStore:
         for w in goal_workouts(goal, workouts):
             ws = _first_monday(date.fromisoformat(w["planned_date"])).isoformat()
             bucket = planned.setdefault(ws, {"km": 0.0, "min": 0.0})
-            bucket["km"] += float(w["distance_km"] or 0)
+            if w["activity_type"] == "run":
+                bucket["km"] += float(w["distance_km"] or 0)
             bucket["min"] += float(w["duration_min"] or 0)
         actual: dict[str, dict[str, float]] = {}
         for a in goal_activities(goal, acts):
             ws = _first_monday(date.fromisoformat(a["start_date"])).isoformat()
             bucket = actual.setdefault(ws, {"km": 0.0, "min": 0.0})
-            bucket["km"] += float(a["distance_km"] or 0)
+            if _activity_matches("run", a["activity_type"]):
+                bucket["km"] += float(a["distance_km"] or 0)
             bucket["min"] += float(a["duration_hours"] or 0) * 60
         return planned, actual
 

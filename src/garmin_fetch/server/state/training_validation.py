@@ -24,7 +24,6 @@ _MAX_DESCRIPTION_CHARS = 200
 #: tools share one vocabulary).
 #: There is no rest workout: a day without a workout is a rest day.
 ACTIVITY_TYPES = ("run", "cycle", "swim", "strength", "other")
-INTENSITIES = ("easy", "moderate", "hard", "race_pace")
 
 #: Workout lifecycle. ``completed`` and ``partial`` both count as done; the
 #: API's derived ``completed`` boolean is computed from this, never stored.
@@ -32,7 +31,7 @@ PLAN_STATUSES = ("planned", "completed", "partial", "skipped")
 
 #: Structured-workout step roles. A workout's ``steps`` is an ordered JSON list
 #: of ``{kind, duration_sec, ...}`` intervals (e.g. warm-up, threshold,
-#: recovery); the targets (HR zone, pace) live on the steps, and the workout's
+#: recovery); each step's intensity target is its HR zone, and the workout's
 #: own ``target_hr_zone`` is the headline zone the plan shows on its card.
 STEP_KINDS = ("warmup", "steady", "work", "recovery", "cooldown", "rest")
 
@@ -87,7 +86,7 @@ def _normalize_steps(value: Any) -> str | None:
     ``value`` may be a list of step dicts or the canonical JSON string (the
     DB, the API and the agent all round-trip the string). Each step needs a
     ``kind`` and a positive ``duration`` (``'15m'``, ``'90s'``, a number of
-    minutes); its optional targets are an HR zone and a pace. Returns None
+    minutes); its one intensity target is an HR zone. Returns None
     for an empty list. Raises ``ValueError`` on a malformed step.
     """
     if value in (None, ""):
@@ -130,35 +129,17 @@ def _normalize_steps(value: Any) -> str | None:
         label = _text(raw.get("label"))
         if label:
             step["label"] = label[:_MAX_STEP_TEXT]
-        intensity = raw.get("intensity")
-        if intensity not in (None, ""):
-            intensity = str(intensity).strip().lower()
-            if intensity not in INTENSITIES:
-                raise ValueError(
-                    f"step {i} intensity must be one of: {', '.join(INTENSITIES)}"
-                )
-            step["intensity"] = intensity
-        if raw.get("target_pace_min_km") not in (None, ""):
-            pace = _parse_opt_float(raw["target_pace_min_km"], f"step {i} target_pace_min_km")
-            if not 1.0 <= pace <= 60.0:
-                raise ValueError(
-                    f"step {i} target_pace_min_km must be between 1 and 60 (decimal min/km)"
-                )
-            step["target_pace_min_km"] = pace
         hr = _text(raw.get("target_hr_zone"))
         if hr:
             step["target_hr_zone"] = hr
-        notes = _text(raw.get("notes"))
-        if notes:
-            step["notes"] = notes[:_MAX_DESCRIPTION_CHARS]
         steps.append(step)
     return json.dumps(steps, ensure_ascii=False) if steps else None
 
 
 def _require_steps(activity_type: Any, steps: Any) -> None:
     """Raise ``ValueError`` unless the workout has at least one step and
-    every non-rest step of a run carries a pace or an HR zone (so the run's
-    distance can be computed from its steps)."""
+    every non-rest step of a run carries an HR zone (so the run's distance
+    can be estimated from its steps at the learned zone paces)."""
     parsed = _parse_steps(steps)
     if not parsed:
         raise ValueError(f"a {activity_type} workout needs at least one step")
@@ -167,13 +148,12 @@ def _require_steps(activity_type: Any, steps: Any) -> None:
     missing = [
         i for i, step in enumerate(parsed, start=1)
         if step.get("kind") != "rest"
-        and not step.get("target_pace_min_km")
         and not is_hr_target(step.get("target_hr_zone"))
     ]
     if missing:
         raise ValueError(
-            f"run step(s) {missing} need a target_pace_min_km or a "
-            "target_hr_zone (e.g. 'Z2'); only 'rest' steps may have neither"
+            f"run step(s) {missing} need a target_hr_zone (e.g. 'Z2'); "
+            "only 'rest' steps may have none"
         )
 
 
@@ -188,11 +168,14 @@ def _normalize_workout(
     change one field without re-sending (or nulling) the rest.
 
     ``status`` is the authoritative lifecycle value (planned/completed/partial/
-    skipped).
+    skipped). There is no ``duration_min`` input: a workout's minutes are
+    always its steps' total. ``distance_km`` is kept only for non-run
+    workouts; a run's distance is always estimated from its steps (see
+    ``TrainingWorkoutStore._derive_totals``).
     """
     keys = list(data) if partial else (
-        "planned_date", "activity_type", "title", "description", "duration_min",
-        "distance_km", "intensity", "target_hr_zone", "status", "steps",
+        "planned_date", "activity_type", "title", "description",
+        "distance_km", "target_hr_zone", "status", "steps",
     )
     fields: dict[str, Any] = {}
     for key in keys:
@@ -211,18 +194,6 @@ def _normalize_workout(
         elif key in ("title", "description", "target_hr_zone"):
             text = _text(value)
             fields[key] = _cap_description(text) if key == "description" else text
-        elif key == "intensity":
-            if value in (None, ""):
-                fields[key] = None
-            else:
-                intensity = str(value).strip().lower()
-                if intensity not in INTENSITIES:
-                    raise ValueError(
-                        f"intensity must be one of: {', '.join(INTENSITIES)}"
-                    )
-                fields[key] = intensity
-        elif key == "duration_min":
-            fields[key] = _parse_opt_nonneg_int(value, "duration_min")
         elif key == "distance_km":
             fields[key] = _parse_opt_float(value, "distance_km")
         elif key == "steps":
@@ -264,7 +235,6 @@ def _workout_row(row: Any) -> dict[str, Any]:
         "description": row["description"],
         "duration_min": row["duration_min"],
         "distance_km": row["distance_km"],
-        "intensity": row["intensity"],
         "target_hr_zone": row["target_hr_zone"],
         "steps": _parse_steps(row["steps"]),
         "status": row["status"],

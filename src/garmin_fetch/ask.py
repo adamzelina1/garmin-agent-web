@@ -327,7 +327,7 @@ _COLUMN_DOCS: dict[str, dict[str, str]] = {
     "training_workout": {
         "activity_type": "run/cycle/swim/strength/other (no rest type: a day without a workout is a rest day)",
         "duration_min": "planned minutes (computed from steps)",
-        "distance_km": "planned km; for a run an ESTIMATE from its steps at the learned zone paces",
+        "distance_km": "planned km; for a run an ESTIMATE from its steps at the learned zone paces (NULL until every step can be priced)",
         "target_hr_zone": "the session's headline HR zone (free text, e.g. 'Z2'); per-segment targets are in steps",
         "steps": (
             "TEXT holding an ordered JSON array (cast `steps::jsonb` before any "
@@ -335,8 +335,8 @@ _COLUMN_DOCS: dict[str, dict[str, str]] = {
             "recovery/cool-down, intervals, strides, ...); at least one on "
             "every workout; stored as "
             "{kind: warmup/steady/work/recovery/cooldown/rest, duration_sec, "
-            "label?, intensity?, target_hr_zone?, target_pace_min_km? (DECIMAL "
-            "min/km, 5.5 = 5:30)}; label is a short segment name (no duration/rep). "
+            "label?, target_hr_zone?}; target_hr_zone is set on every non-rest "
+            "run step; label is a short segment name (no duration/rep). "
             "Intervals are written out one step per rep. "
             "When WRITING via training_apply pass a friendly `duration` "
             "string ('15m', '90s', '1:30') instead of seconds"
