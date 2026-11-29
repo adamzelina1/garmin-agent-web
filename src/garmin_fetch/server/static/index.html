@@ -485,8 +485,8 @@
                     border-color:var(--accent); filter:none; }
   .plan-week.loading { opacity:.55; transition:opacity .15s ease; }
   .plan-head .spacer { flex:1; }
-  .plan-card.skipped { opacity:.6; }
-  .plan-card.skipped .pc-title { text-decoration:line-through; }
+  .plan-card.skipped, .plan-card.missed { opacity:.6; }
+  .plan-card.skipped .pc-title, .plan-card.missed .pc-title { text-decoration:line-through; }
   .plan-card .pc-skip { display:inline-flex; align-items:center; font-size:10px; font-weight:700;
     text-transform:uppercase; letter-spacing:.06em; color:var(--err); margin-left:6px; }
   .plan-list { display:flex; flex-direction:column; gap:14px; }
@@ -504,8 +504,8 @@
   .pl-row .pl-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .pl-row .pl-meta { display:flex; align-items:baseline; color:var(--muted); font-size:11px; white-space:nowrap; }
   .pl-row.done .pl-title { color:var(--muted); text-decoration:line-through; }
-  .pl-row.skipped { opacity:.6; }
-  .pl-row.skipped .pl-title { text-decoration:line-through; }
+  .pl-row.skipped, .pl-row.missed { opacity:.6; }
+  .pl-row.skipped .pl-title, .pl-row.missed .pl-title { text-decoration:line-through; }
   .goal-modal { max-width:760px; width:92vw; max-height:86vh; overflow:auto; }
   .goal-modal h3 { position:sticky; top:0; background:var(--panel); z-index:1; }
   .goal-form { display:flex; flex-direction:column; gap:8px; }
@@ -895,6 +895,7 @@
             <option value="completed">Completed</option>
             <option value="partial">Partial</option>
             <option value="skipped">Skipped</option>
+            <option value="missed">Missed</option>
           </select>
         </div>
       </div>
@@ -2001,7 +2002,7 @@ function renderPlanList(workouts) {
       const row = document.createElement("div");
       row.className = "pl-row"
         + (isDone(w) ? " done" : "")
-        + (w.status === "skipped" ? " skipped" : "");
+        + (w.status === "skipped" || w.status === "missed" ? " " + w.status : "");
       const date = document.createElement("span");
       date.className = "pl-date";
       date.textContent = DAY_LABELS[(parseISO(w.planned_date).getDay() + 6) % 7] + " " + parseISO(w.planned_date).getDate();
@@ -2850,7 +2851,7 @@ function workoutCard(w) {
   const card = document.createElement("div");
   card.className = "plan-card"
     + (isDone(w) ? " done" : "")
-    + (w.status === "skipped" ? " skipped" : "");
+    + (w.status === "skipped" || w.status === "missed" ? " " + w.status : "");
   card.style.borderLeftColor = isDone(w) ? "#22c55e" : color;
   const hasSteps = !!(w.steps && w.steps.length);
   if ((w.description && w.description.trim()) || hasSteps) {
@@ -2868,10 +2869,10 @@ function workoutCard(w) {
     done.className = "pc-done";
     done.textContent = w.status === "partial" ? "Partial" : "Done";
     head.appendChild(done);
-  } else if (w.status === "skipped") {
+  } else if (w.status === "skipped" || w.status === "missed") {
     const skip = document.createElement("span");
     skip.className = "pc-skip";
-    skip.textContent = "Skipped";
+    skip.textContent = w.status === "missed" ? "Missed" : "Skipped";
     head.appendChild(skip);
   }
   const title = document.createElement("div");

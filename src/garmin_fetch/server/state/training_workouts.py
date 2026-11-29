@@ -292,18 +292,21 @@ class TrainingWorkoutStore:
         return [dict(a) for a in rows]
 
     def autocomplete(self, user_id: int) -> dict[str, int]:
-        """Mark planned workouts complete by matching synced activities.
+        """Settle due workouts against the synced activities.
 
-        Best-effort and idempotent: only moves a workout from planned to
-        completed, never un-completes and never touches a skipped one. A
-        workout is matched to an activity of the same family on the
-        planned day, then on the adjacent days (±1) — a long run logged the next
-        morning still counts. Each activity completes at most one workout, and
-        same-day matches take priority over the adjacent-day fallback (so an
-        activity is never claimed by two workouts, nor borrowed from a day whose
-        own workout still needs it). Dead ``completed_activity_id`` links (an
-        activity removed by a re-parse) are cleared first. Future workouts are
-        never touched. Returns {"completed": n}.
+        Best-effort and idempotent. A planned or missed workout is matched to
+        an activity of the same family on the planned day, then on the
+        adjacent days (±1) — a long run logged the next morning still counts —
+        and becomes ``completed``. Each activity completes at most one
+        workout, and same-day matches take priority over the adjacent-day
+        fallback (so an activity is never claimed by two workouts, nor
+        borrowed from a day whose own workout still needs it). A planned
+        workout still unmatched once its last matching day (planned + 1) is
+        over becomes ``missed``; a later sync that brings its activity still
+        completes it. Never un-completes and never touches a skipped one.
+        Dead ``completed_activity_id`` links (an activity removed by a
+        re-parse) are cleared first. Future workouts are never touched.
+        Returns {"completed": n, "missed": n}.
         """
         now = datetime.now(timezone.utc).isoformat()
         with self._pool.connection() as conn:
@@ -323,12 +326,12 @@ class TrainingWorkoutStore:
             )
             workouts = conn.execute(
                 "SELECT * FROM training_workout WHERE user_id = %s "
-                "AND (status IS NULL OR status = 'planned') "
+                "AND status IN ('planned', 'missed') "
                 "ORDER BY planned_date, id",
                 (user_id,),
             ).fetchall()
             if not workouts:
-                return {"completed": 0}
+                return {"completed": 0, "missed": 0}
             lo = (
                 date.fromisoformat(min(w["planned_date"] for w in workouts))
                 - timedelta(days=1)
@@ -400,7 +403,22 @@ class TrainingWorkoutStore:
                         "updated_at = %s WHERE user_id = %s AND id = %s",
                         updates,
                     )
-        return {"completed": len(updates)}
+            # Planned + 1 is the last day an activity can still match, so a
+            # workout is missed once that day is over too.
+            cutoff = (date.fromisoformat(today) - timedelta(days=2)).isoformat()
+            missed = [
+                (now, user_id, w["id"]) for w in workouts
+                if w["status"] == "planned" and w["id"] not in matched
+                and w["planned_date"] <= cutoff
+            ]
+            if missed:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "UPDATE training_workout SET status = 'missed', "
+                        "updated_at = %s WHERE user_id = %s AND id = %s",
+                        missed,
+                    )
+        return {"completed": len(updates), "missed": len(missed)}
 
     def close(self) -> None:
         if self._owns_pool:

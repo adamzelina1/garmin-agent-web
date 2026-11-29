@@ -273,10 +273,12 @@ class SyncManager:
             db.close()
 
     def _autocomplete_plan(self, user_id: int) -> None:
-        """Mark planned workouts completed against the freshly synced activities.
+        """Mark due workouts completed (or missed) against the freshly synced
+        activities.
 
         Best-effort: a failure only logs a warning and is retried on the next
-        sync (the matcher is idempotent and only ever completes, never un-does).
+        sync (the matcher is idempotent: it only completes or marks missed, never
+        un-does).
         """
         try:
             result = self.training.workouts.autocomplete(user_id)
@@ -285,10 +287,10 @@ class SyncManager:
                 "training-plan autocomplete failed for user %s: %s", user_id, exc
             )
             return
-        if result.get("completed"):
+        if result["completed"] or result["missed"]:
             logger.info(
-                "autocompleted %d workout(s) for user %s",
-                result["completed"], user_id,
+                "autocompleted %d workout(s), marked %d missed for user %s",
+                result["completed"], result["missed"], user_id,
             )
 
     def _record_failure(

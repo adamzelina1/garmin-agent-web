@@ -215,7 +215,7 @@ _TABLE_NOTES: dict[str, str] = {
     "training_workout": (
         "planned workouts; READ-ONLY via SQL — write only through "
         "training_apply. planned_date places a workout in its week. status is "
-        "planned/completed/partial/skipped; target_hr_zone is the headline zone, per-segment targets live in steps"
+        "planned/completed/partial/skipped/missed; target_hr_zone is the headline zone, per-segment targets live in steps"
     ),
     "training_goal": (
         "the account's ONE long-term goal (an event such as a marathon); the "
@@ -341,7 +341,11 @@ _COLUMN_DOCS: dict[str, dict[str, str]] = {
             "When WRITING via training_apply pass a friendly `duration` "
             "string ('15m', '90s', '1:30') instead of seconds"
         ),
-        "status": "planned/completed/partial/skipped; 'partial' and 'completed' both count as done",
+        "status": (
+            "planned/completed/partial/skipped/missed; 'partial' and 'completed' both "
+            "count as done; 'skipped' = dropped on purpose, 'missed' = set by the sync "
+            "when the day passed with no matching activity"
+        ),
         "completed_activity_id": (
             "activity_summaries.activity_id that satisfied it — join for actual stats"
         ),

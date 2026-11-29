@@ -78,7 +78,13 @@ class WorkoutEdit(_Spec):
             "work's zone, kept in step when the steps change; per-segment zones go on the steps"
         ),
     )
-    status: Literal[PLAN_STATUSES] | None = None
+    status: Literal[PLAN_STATUSES] | None = Field(
+        None,
+        description=(
+            "'skipped' = dropped on purpose; 'missed' is set by the sync when the day "
+            "passed with no matching activity"
+        ),
+    )
     steps: Annotated[list[Step] | None, Loose] = Field(
         None,
         description=(

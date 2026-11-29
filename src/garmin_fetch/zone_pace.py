@@ -360,8 +360,8 @@ def estimate_run_km(
 def reprice_planned_runs(conn: Any, user_id: int) -> int:
     """Re-estimate ``distance_km`` of every still-planned run from its steps
     at the current zone paces, so the km follow the paces as they change (NULL
-    while a step can't be priced). Completed and skipped runs keep the
-    estimate they were planned with.
+    while a step can't be priced). Runs no longer planned (completed,
+    skipped, missed) keep the estimate they were planned with.
     ``conn`` must be RLS-bound to the user; the caller commits. Returns the
     number of runs whose estimate changed."""
     paces = read_zone_paces(conn)
@@ -370,7 +370,7 @@ def reprice_planned_runs(conn: Any, user_id: int) -> int:
     rows = conn.execute(
         "SELECT id, distance_km, steps FROM training_workout "
         "WHERE user_id = %s AND activity_type = 'run' AND steps IS NOT NULL "
-        "AND (status IS NULL OR status = 'planned')",
+        "AND status = 'planned'",
         (user_id,),
     ).fetchall()
     updates = []

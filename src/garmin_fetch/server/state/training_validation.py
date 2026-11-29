@@ -25,9 +25,11 @@ _MAX_DESCRIPTION_CHARS = 200
 #: There is no rest workout: a day without a workout is a rest day.
 ACTIVITY_TYPES = ("run", "cycle", "swim", "strength", "other")
 
-#: Workout lifecycle. ``completed`` and ``partial`` both count as done; the
-#: API's derived ``completed`` boolean is computed from this, never stored.
-PLAN_STATUSES = ("planned", "completed", "partial", "skipped")
+#: Workout lifecycle. ``completed`` and ``partial`` both count as done.
+#: ``skipped`` is a deliberate drop (by the user or the agent); ``missed`` is
+#: set by the sync's autocomplete once a planned day has passed with no
+#: matching activity, and still turns ``completed`` if one syncs later.
+PLAN_STATUSES = ("planned", "completed", "partial", "skipped", "missed")
 
 #: Structured-workout step roles. A workout's ``steps`` is an ordered JSON list
 #: of ``{kind, duration_sec, ...}`` intervals (e.g. warm-up, threshold,
@@ -167,8 +169,8 @@ def _normalize_workout(
     ``partial`` only the keys present in ``data`` are returned, so an edit can
     change one field without re-sending (or nulling) the rest.
 
-    ``status`` is the authoritative lifecycle value (planned/completed/partial/
-    skipped). There is no ``duration_min`` input: a workout's minutes are
+    ``status`` is the authoritative lifecycle value (see
+    :data:`PLAN_STATUSES`). There is no ``duration_min`` input: a workout's minutes are
     always its steps' total. ``distance_km`` is kept only for non-run
     workouts; a run's distance is always estimated from its steps (see
     ``TrainingWorkoutStore._derive_totals``).
