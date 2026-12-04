@@ -3789,10 +3789,12 @@ async function loadConfig() {
 }
 
 // Long-term memory is edited as one "key: value" fact per line; values are
-// flattened to a single line so the textarea round-trips cleanly.
+// flattened to a single line so the textarea round-trips cleanly. Each stored
+// fact also carries the date it was last saved, which the server keeps for
+// lines left unchanged.
 function memoryToText(mem) {
   return Object.entries(mem || {})
-    .map(([k, v]) => `${k}: ${String(v).replace(/\s+/g, " ").trim()}`)
+    .map(([k, f]) => `${k}: ${f.value.replace(/\s+/g, " ").trim()}`)
     .join("\n");
 }
 
@@ -3821,7 +3823,7 @@ const TEXT_SETTINGS = {
   memory: {
     title: "Long-term memory",
     hidden: "cfg-memory",
-    help: "One fact per line as key: value (up to 40 facts). The agent also updates these during chat; saving here replaces the whole list.",
+    help: "One fact per line as key: value (up to 40 facts). The agent also updates these during chat; saving here replaces the whole list. Each fact keeps the date it was last changed, which the agent uses to spot facts that may be out of date.",
     placeholder: "e.g. injury: left achilles, easing\ngoal: sub-3 marathon in April\nprefers: morning runs",
   },
 };

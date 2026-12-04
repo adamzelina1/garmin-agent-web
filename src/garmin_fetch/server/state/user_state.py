@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, TypedDict
 
 from ...db import open_pg_pool
 
@@ -28,7 +28,7 @@ _MAX_KEY = 80
 _MAX_VALUE = 2000
 #: Soft cap on the number of facts in the long-term profile. The whole profile
 #: is injected into every turn, so growth is bounded: adding a new key past the
-#: cap is rejected until the agent consolidates or forgets.
+#: cap is rejected until the agent merges or forgets keys.
 _MAX_FACTS = 40
 #: Training principles are free-form markdown the athlete writes, so they get a
 #: larger cap than a single memory value.
@@ -126,13 +126,26 @@ class UserState:
         self._pool.close()
 
 
+class MemoryFact(TypedDict):
+    """One long-term fact: its text and the UTC date it was last saved."""
+
+    value: str
+    updated: str
+
+
 class PgMemory:
     """DB-backed long-term memory implementing the agent's memory interface.
 
-    Facts are stored as one JSON dict under the ``memory`` key of the user's
-    ``user_state`` row. Kept deliberately small: the whole profile is injected
-    into every turn, so a soft cap (``max_facts``) forces consolidation rather
-    than endless accumulation.
+    Facts are stored as one JSON object ``{key: {value, updated}}`` under the
+    ``memory`` key of the user's ``user_state`` row. ``updated`` is the ISO date
+    the fact was last saved, so the agent can tell an old fact from a fresh one.
+    Kept deliberately small: the whole profile is injected into every turn, so
+    a soft cap (``max_facts``) forces consolidation rather than endless
+    accumulation.
+
+    The agent only ever changes named keys (:meth:`update`), so a fact it does
+    not mention can never be dropped by accident; the whole-profile
+    :meth:`replace` is the Settings editor's path.
     """
 
     #: Exposed so the agent (and its prompt) can gauge how full memory is and
@@ -143,21 +156,7 @@ class PgMemory:
         self._state = state
         self._user_id = user_id
 
-    def _read(self) -> dict[str, str]:
-        raw = self._state.get(self._user_id, _KEY_MEMORY)
-        if not raw:
-            return {}
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        return {
-            k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)
-        }
-
-    def _write(self, data: dict[str, str]) -> None:
+    def _write(self, data: dict[str, MemoryFact]) -> None:
         self._state.set(
             self._user_id,
             _KEY_MEMORY,
@@ -165,15 +164,21 @@ class PgMemory:
         )
 
     @staticmethod
-    def _clean_facts(facts: dict[str, Any]) -> dict[str, str]:
+    def _today() -> str:
+        return datetime.now(timezone.utc).date().isoformat()
+
+    @staticmethod
+    def _clean_values(values: dict[str, Any]) -> dict[str, str]:
         """Strip and validate a ``{key: value}`` batch; raises ``ValueError``."""
-        if not isinstance(facts, dict):
+        if not isinstance(values, dict):
             raise ValueError("facts must be an object of {key: value}")
         clean: dict[str, str] = {}
-        for key, value in facts.items():
+        for key, value in values.items():
             key, value = str(key).strip(), str(value).strip()
             if not key or len(key) > _MAX_KEY:
                 raise ValueError(f"key must be 1..{_MAX_KEY} characters")
+            if not value:
+                raise ValueError(f"value for {key!r} is empty; forget the key instead")
             if len(value) > _MAX_VALUE:
                 raise ValueError(f"value must be at most {_MAX_VALUE} characters")
             clean[key] = value
@@ -183,51 +188,60 @@ class PgMemory:
     def _cap_error(keys: Iterable[str]) -> ValueError:
         listed = ", ".join(sorted(keys)) or "(none)"
         return ValueError(
-            f"memory is full ({_MAX_FACTS} facts max); consolidate overlapping "
-            f"keys or forget stale ones before adding. Current keys: {listed}"
+            f"memory is full ({_MAX_FACTS} facts max); merge overlapping keys "
+            f"(save the merged fact and forget the old keys in the same call) or "
+            f"forget stale ones before adding. Current keys: {listed}"
         )
 
-    def get(self) -> dict[str, str]:
-        return self._read()
+    def get(self) -> dict[str, MemoryFact]:
+        raw = self._state.get(self._user_id, _KEY_MEMORY)
+        return json.loads(raw) if raw else {}
 
-    def remember(self, facts: dict[str, Any]) -> int:
-        """Upsert a batch of facts; returns the new total count.
+    def update(
+        self, facts: dict[str, Any] | None = None, forget: Iterable[str] | None = None
+    ) -> int:
+        """Forget ``forget`` keys, then upsert ``facts``, in one write.
 
-        An existing key is overwritten (never duplicated). Adding a *new* key
-        when the profile is already at ``max_facts`` is rejected so the agent
-        has to consolidate first.
+        Returns the new total. Every key to forget must exist. Saving a fact
+        stamps it with today's date, even when the value is unchanged (it was
+        just confirmed). Rejected if the result exceeds ``max_facts``, so
+        merging two keys into one is a single call that both saves and forgets.
         """
-        clean = self._clean_facts(facts)
-        data = self._read()
+        clean = self._clean_values(facts or {})
+        drop = [str(k).strip() for k in (forget or [])]
+        if not clean and not drop:
+            raise ValueError("give facts to save and/or keys to forget")
+        data = self.get()
+        missing = [k for k in drop if k not in data]
+        if missing:
+            raise ValueError("no such key(s): " + ", ".join(missing))
         existing = set(data)
-        data.update(clean)
+        for key in drop:
+            del data[key]
+        today = self._today()
+        for key, value in clean.items():
+            data[key] = {"value": value, "updated": today}
         if len(data) > _MAX_FACTS:
             raise self._cap_error(existing)
         self._write(data)
         return len(data)
 
-    def forget(self, keys: Iterable[str]) -> list[str]:
-        """Delete the given keys; returns the keys actually removed."""
-        data = self._read()
-        removed = [k for k in (str(k).strip() for k in keys) if k in data]
-        if not removed:
-            return []
-        for key in removed:
-            del data[key]
-        self._write(data)
-        return removed
+    def replace(self, values: dict[str, Any]) -> int:
+        """Overwrite the whole profile from ``{key: value}``; returns the count.
 
-    def replace(self, facts: dict[str, Any]) -> int:
-        """Overwrite the whole profile with ``facts``; returns the new count.
-
-        The consolidation path: the agent sends the complete intended fact set
-        (overlapping keys merged, stale ones dropped). Rejected if it would
-        exceed the cap.
+        The Settings editor's save. A fact whose value is unchanged keeps its
+        date; new or edited ones are stamped today. Rejected past the cap.
         """
-        clean = self._clean_facts(facts)
+        clean = self._clean_values(values)
         if len(clean) > _MAX_FACTS:
             raise self._cap_error(clean)
-        self._write(clean)
+        old = self.get()
+        today = self._today()
+        self._write({
+            key: old[key] if key in old and old[key]["value"] == value
+            else {"value": value, "updated": today}
+            for key, value in clean.items()
+        })
         return len(clean)
 
 

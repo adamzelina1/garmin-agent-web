@@ -59,13 +59,11 @@ class _Memory(Protocol):
     #: Soft cap on the number of facts, used to nudge consolidation.
     max_facts: int
 
-    def get(self) -> dict[str, str]: ...
+    def get(self) -> dict[str, Any]: ...
 
-    def remember(self, facts: dict[str, Any]) -> int: ...
-
-    def forget(self, keys: list[str]) -> list[str]: ...
-
-    def replace(self, facts: dict[str, Any]) -> int: ...
+    def update(
+        self, facts: dict[str, Any] | None = None, forget: list[str] | None = None
+    ) -> int: ...
 
 
 class _Principles(Protocol):
@@ -470,11 +468,17 @@ def _memory_prompt(memory: _Memory) -> str | None:
     facts = memory.get()
     if not facts:
         return None
-    lines = "\n".join(f"- **{key}**: {value}" for key, value in facts.items())
+    lines = "\n".join(
+        f"- **{key}** (saved {fact['updated']}): {fact['value']}"
+        for key, fact in facts.items()
+    )
     return (
         "## Long-term memory about this athlete\n\n"
-        "Facts recorded in earlier conversations. Use them to personalise; keep "
-        "them current with the `memory` tool.\n\n"
+        "Facts recorded in earlier conversations, each with the date it was "
+        "last saved. Use them to personalise; keep them current with the "
+        "`memory` tool. A fact months old about something that changes (shoes, "
+        "injuries, goals, routines) may be out of date: confirm it with the "
+        "athlete before leaning on it, then re-save it to refresh its date.\n\n"
         + lines
         + _memory_fullness(len(facts), memory.max_facts, prompt=True)
     )
@@ -484,7 +488,7 @@ def _memory_fullness(total: int, cap: int, *, prompt: bool = False) -> str:
     """How full the profile is, pushing consolidation near/at the cap. Shared
     by the memory instruction (``prompt=True``) and the memory tool's reply."""
     if cap and total >= cap:
-        note = f"Memory is FULL ({total}/{cap} facts): consolidate or forget before adding."
+        note = f"Memory is FULL ({total}/{cap} facts): merge or forget keys before adding."
     elif cap and total >= cap - 5:
         note = f"Memory is nearly full ({total}/{cap} facts): prefer updating or merging keys."
     elif prompt:
@@ -2190,9 +2194,8 @@ def _register_tools(
 
         @tool("Updating memory…", name="memory")
         def memory_tool(
-            action: str = "set",
-            facts: dict[str, Any] | None = None,
-            keys: list[str] | None = None,
+            facts: Annotated[dict[str, Any] | None, Loose] = None,
+            forget: Annotated[list[str] | None, AsList] = None,
         ) -> Any:
             """Maintain durable facts about the athlete (long-term memory).
 
@@ -2210,29 +2213,22 @@ def _register_tools(
             the full answer to the user's question — never end a turn with only
             a note that something was saved.
 
-            - ``action="set"`` (default): upsert ``facts`` ({snake_case_key: value}).
-            - ``action="forget"``: delete ``keys`` that are wrong, stale or superseded.
-            - ``action="replace"``: overwrite the WHOLE profile with ``facts`` —
-              how you consolidate overlapping keys.
+            Only the keys you name change; every other fact stays as it is.
+
+            - ``facts``: {snake_case_key: value} to save. A key that exists is
+              overwritten; each saved fact is dated today (re-save an unchanged
+              fact to mark it as just confirmed).
+            - ``forget``: keys to delete because they are wrong, stale or
+              superseded. To merge overlapping keys, save the merged fact and
+              forget the old keys in the same call.
             """
-            action = (action or "set").strip().lower()
-            if action == "forget":
-                if not keys:
-                    raise ValueError("keys is required for action=forget")
-                removed = memory.forget(keys)
-                if not removed:
-                    raise ValueError("no such key(s): " + ", ".join(map(str, keys)))
-                reply, total = "forgotten: " + ", ".join(removed), len(memory.get())
-            elif action in ("set", "replace"):
-                if not facts:
-                    raise ValueError(f"facts is required for action={action}")
-                if action == "set":
-                    reply, total = "saved", memory.remember(facts)
-                else:
-                    reply, total = "replaced profile", memory.replace(facts)
-            else:
-                raise ValueError("action must be set, forget or replace")
-            return reply + _memory_fullness(total, memory.max_facts)
+            total = memory.update(facts, forget)
+            parts = []
+            if facts:
+                parts.append("saved: " + ", ".join(facts))
+            if forget:
+                parts.append("forgotten: " + ", ".join(forget))
+            return "; ".join(parts) + _memory_fullness(total, memory.max_facts)
 
     if training is not None:
         # Imported here: ``server`` imports this module, so it cannot be

@@ -460,8 +460,9 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
                 PgPrinciples(state, user["id"]).set(body.training_principles)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
-        # Long-term memory is edited here as a whole-profile replace (the same
-        # store the agent writes through), with the fact cap enforced.
+        # Long-term memory is edited here as a whole-profile replace of
+        # {key: value} (the same store the agent writes through), with the fact
+        # cap enforced; unchanged facts keep their saved date.
         if body.memory is not None:
             state: UserState = request.app.state.state
             try:
