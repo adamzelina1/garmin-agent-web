@@ -8,20 +8,24 @@
 # docker/initdb/01-roles.sh; GARMIN_ADMIN_DB_URL connects as the superuser
 # (POSTGRES_USER) only for idempotent role bootstrap on later starts.
 #
-# Override the passwords (and the matching GARMIN_DB_URL / GARMIN_READONLY_DB_URL
-# in .env) for anything exposed beyond localhost.
+# Role passwords come from .env (GARMIN_PG_*_PASSWORD, see .env.example) and
+# fall back to the dev defaults below. Set them for anything exposed beyond
+# localhost, and keep the localhost DSNs in .env in step for local dev. They
+# are only applied when the volume is first created: changing them later
+# needs ALTER ROLE ... PASSWORD in the running database as well.
+# Use URL-safe characters: they are spliced into the DSNs below.
 services:
   db:
     image: postgres:17
     container_name: garmin-db
     environment:
       POSTGRES_USER: garmin
-      POSTGRES_PASSWORD: garmin
+      POSTGRES_PASSWORD: ${GARMIN_PG_ADMIN_PASSWORD:-garmin}
       POSTGRES_DB: garmin
       POSTGRES_APP_USER: garmin_app
-      POSTGRES_APP_PASSWORD: garmin_app
+      POSTGRES_APP_PASSWORD: ${GARMIN_PG_APP_PASSWORD:-garmin_app}
       POSTGRES_READONLY_USER: garmin_readonly
-      POSTGRES_READONLY_PASSWORD: garmin_readonly
+      POSTGRES_READONLY_PASSWORD: ${GARMIN_PG_READONLY_PASSWORD:-garmin_readonly}
     # Loopback only: the default role passwords above must not be reachable
     # from the network. The server container talks to `db` over the compose
     # network and local dev uses localhost, so neither needs more. Both
@@ -50,9 +54,9 @@ services:
     container_name: garmin-server
     env_file: .env
     environment:
-      GARMIN_DB_URL: postgresql://garmin_app:garmin_app@db:5432/garmin
-      GARMIN_READONLY_DB_URL: postgresql://garmin_readonly:garmin_readonly@db:5432/garmin
-      GARMIN_ADMIN_DB_URL: postgresql://garmin:garmin@db:5432/garmin
+      GARMIN_DB_URL: postgresql://garmin_app:${GARMIN_PG_APP_PASSWORD:-garmin_app}@db:5432/garmin
+      GARMIN_READONLY_DB_URL: postgresql://garmin_readonly:${GARMIN_PG_READONLY_PASSWORD:-garmin_readonly}@db:5432/garmin
+      GARMIN_ADMIN_DB_URL: postgresql://garmin:${GARMIN_PG_ADMIN_PASSWORD:-garmin}@db:5432/garmin
     ports:
       - "8000:8000"
     depends_on:

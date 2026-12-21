@@ -18,7 +18,7 @@ uv run garmin-trace --failures --all-users --since <date>   # failed tool calls 
 uv add <pkg>                         # add a dependency
 ```
 
-There is no test suite and no linter configured. The project is deliberately test-free — use ephemeral one-off scripts in the scratchpad if you need to verify something. There is also deliberately **no migration/backfill logic in the codebase**; `create_schema` is idempotent and that is all. When a change leaves old data behind, clean it up with a temporary one-time script (scratchpad, run once, never committed).
+There is no test suite. Lint with `uvx ruff check src` (config in `pyproject.toml`: real errors only — syntax, undefined names, unused imports). The project is deliberately test-free — use ephemeral one-off scripts in the scratchpad if you need to verify something. There is also deliberately **no migration/backfill logic in the codebase**; `create_schema` is idempotent and that is all. When a change leaves old data behind, clean it up with a temporary one-time script (scratchpad, run once, never committed).
 
 ## No Legacy Guards or Backward-Compatibility Shims
 

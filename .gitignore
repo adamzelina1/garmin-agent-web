@@ -23,5 +23,9 @@ meta.json
 # Local user data (per-user sync state)
 data/
 
-# Test cache
+# Test / lint caches
 .pytest_cache/
+.ruff_cache/
+
+# Scratch files from local tooling
+.cua_tmp/

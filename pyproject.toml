@@ -37,6 +37,17 @@ packages = ["src/garmin_fetch"]
 [tool.uv]
 package = true
 
+# Lint: `uvx ruff check src`. Baseline = real errors only (syntax, undefined
+# names, unused imports/variables); the code passes it cleanly. Stricter sets
+# (I, UP, B with B008 ignored for FastAPI's Depends) can be added later.
+[tool.ruff]
+target-version = "py314"
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
 [dependency-groups]
 dev = [
     "ipykernel>=7.3.0",

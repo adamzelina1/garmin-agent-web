@@ -6,8 +6,9 @@
 FROM python:3.14-slim
 
 # uv handles the dependency install and the project build (pyproject.toml +
-# uv.lock); no system python, matching local dev.
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# uv.lock); no system python, matching local dev. Pinned (not :latest) so a
+# rebuild never silently picks up a new uv; bump it deliberately.
+COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /uvx /bin/
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
