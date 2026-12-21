@@ -51,6 +51,8 @@ main() {
     docker compose up -d
     healthy || { echo "HEALTH CHECK FAILED"; docker logs --tail 30 garmin-server; rollback; }
     docker image prune -f > /dev/null
+    # Every build adds layers to the cache; keep one week, so it can't grow forever.
+    docker builder prune -f --filter until=168h > /dev/null
     if ! git diff --quiet "$old" "$new" -- deploy/systemd deploy/duckdns; then
         echo "NOTE: deploy/systemd or deploy/duckdns changed; run: sudo $PWD/deploy/install.sh"
     fi
