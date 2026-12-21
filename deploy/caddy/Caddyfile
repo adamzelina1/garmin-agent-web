@@ -9,3 +9,19 @@
 	}
 	reverse_proxy server:8000
 }
+
+# OSRS Agent (github.com/adamzelina1/osrs-agent), a separate project on this server. Its container
+# osrs-web joins this project's Docker network; the domain comes from OSRS_DOMAIN in the server's .env.
+{$OSRS_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	reverse_proxy osrs-web:3000 {
+		# Chat answers stream as server-sent events: pass each chunk on as it comes.
+		flush_interval -1
+	}
+}

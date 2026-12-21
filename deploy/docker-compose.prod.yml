@@ -2,6 +2,7 @@
 # Enabled only where .env sets
 #   COMPOSE_FILE=docker-compose.yml:deploy/docker-compose.prod.yml
 #   GARMIN_DOMAIN=<public hostname>
+#   OSRS_DOMAIN=<public hostname of the OSRS Agent app, served by the same Caddy>
 # so local dev (no COMPOSE_FILE) is unchanged. Paths are relative to the repo root.
 services:
   db:
@@ -20,6 +21,7 @@ services:
     restart: unless-stopped
     environment:
       GARMIN_DOMAIN: ${GARMIN_DOMAIN:?set GARMIN_DOMAIN in .env}
+      OSRS_DOMAIN: ${OSRS_DOMAIN:?set OSRS_DOMAIN in .env}
     ports:
       - "80:80"
       - "443:443"
