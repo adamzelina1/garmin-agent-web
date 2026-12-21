@@ -55,3 +55,14 @@ Data flow: Garmin Connect → sync worker → raw JSON in `metrics`/`activities`
 RLS is the security boundary: every data table has `user_id` as PK prefix, `FORCE ROW LEVEL SECURITY`, and a `user_isolation` policy; `users` is exempt. Preserve this when adding tables (new agent-visible tables also need a `garmin_readonly` GRANT and an `_ALLOWED_TABLES` entry).
 
 RLS keys off the `app.user_id` setting, so `garmin_readonly` must never be able to change it: `setup_db.ensure_roles` revokes `EXECUTE` on `set_config` from PUBLIC (granting it back to `garmin_app` only) and the server refuses to start if the agent role can still call it. Any code that runs SQL as the agent role must set the user with `SET LOCAL`, not `set_config`.
+
+## Deployment
+
+**Pushing to `main` deploys to production within 5 minutes**, so do risky work on a branch. Production is a home Ubuntu server reached as `ssh zeldoserver`; the checkout is `/opt/garmin/garmin_agent`. This repo is public: keep hostnames, IPs and secrets out of it (they live in the server's `.env` and `/etc/duckdns/`).
+
+Everything server-side is in `deploy/`:
+
+- `docker-compose.prod.yml` layers the production stack on `docker-compose.yml`: `restart` for `db`, `FORWARDED_ALLOW_IPS` for `server` (so rate limits see real client IPs; only safe while port 8000 stays LAN-only) and a Caddy container that terminates HTTPS for `GARMIN_DOMAIN` (`caddy/Caddyfile`, Let's Encrypt, certs in the `caddy_data` volume). It is active only where `.env` sets `COMPOSE_FILE=docker-compose.yml:deploy/docker-compose.prod.yml`, so local dev is unaffected.
+- `garmin-deploy.sh` runs every 5 minutes (`systemd/garmin-deploy.timer`, as the deploy user in the docker group, from the checkout): fetches `origin/main`, resets to it, builds while the old container serves, health-checks `:8000` and rolls back to the previous commit on failure. Run now: `ssh zeldoserver garmin-deploy` (`--force` to rebuild). Logs: `journalctl -u garmin-deploy`. It is wrapped in a function because the reset rewrites it while it runs.
+- `duckdns/duckdns-update` (root, `duckdns.timer`, every 5 minutes) keeps the DuckDNS name on the current home IP; subdomain and token are in `/etc/duckdns/`.
+- `install.sh` (idempotent, `sudo`) sets up a fresh server or re-applies `deploy/systemd/` and `deploy/duckdns/` changes, which a deploy alone does not install; `garmin-deploy` prints a reminder when they change. It lists the hand-made parts: `.env`, `GARMIN_DOMAIN`, the DuckDNS token, router forwarding of 80/443.

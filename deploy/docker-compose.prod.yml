@@ -1,0 +1,36 @@
+# Production additions for the home server, layered on docker-compose.yml.
+# Enabled only where .env sets
+#   COMPOSE_FILE=docker-compose.yml:deploy/docker-compose.prod.yml
+#   GARMIN_DOMAIN=<public hostname>
+# so local dev (no COMPOSE_FILE) is unchanged. Paths are relative to the repo root.
+services:
+  db:
+    restart: unless-stopped
+
+  server:
+    environment:
+      # Trust X-Forwarded-For from Caddy so rate limits see real client IPs.
+      # Only safe because port 8000 is reachable on the LAN alone (not forwarded).
+      FORWARDED_ALLOW_IPS: "*"
+
+  # HTTPS in front of the app, with an automatic Let's Encrypt certificate.
+  caddy:
+    image: caddy:2
+    container_name: garmin-caddy
+    restart: unless-stopped
+    environment:
+      GARMIN_DOMAIN: ${GARMIN_DOMAIN:?set GARMIN_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - server
+
+volumes:
+  caddy_data:
+  caddy_config:

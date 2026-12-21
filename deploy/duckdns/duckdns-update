@@ -1,0 +1,12 @@
+#!/bin/sh
+# Tell DuckDNS this server's current public IP (DuckDNS reads it from the request).
+# Runs as root via duckdns.timer every 5 minutes. Installed to /usr/local/bin by
+# deploy/install.sh. Both inputs stay on the server, never in git:
+#   /etc/duckdns/domain   the subdomain, e.g. "myname" for myname.duckdns.org
+#   /etc/duckdns/token    the DuckDNS account token (mode 600)
+set -e
+DOMAIN=$(cat /etc/duckdns/domain)
+TOKEN=$(cat /etc/duckdns/token)
+RESULT=$(curl -fsS --max-time 20 "https://www.duckdns.org/update?domains=${DOMAIN}&token=${TOKEN}&ip=")
+echo "duckdns: ${RESULT}"
+[ "$RESULT" = "OK" ]

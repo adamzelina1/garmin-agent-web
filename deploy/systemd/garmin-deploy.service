@@ -1,0 +1,11 @@
+[Unit]
+Description=Deploy garmin_web from GitHub if changed
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# @DEPLOY_USER@ and @APP@ are filled in by deploy/install.sh.
+User=@DEPLOY_USER@
+ExecStart=@APP@/deploy/garmin-deploy.sh
+TimeoutStartSec=15min

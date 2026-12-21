@@ -1,0 +1,11 @@
+# The domain comes from GARMIN_DOMAIN in the server's .env (see docker-compose.prod.yml).
+{$GARMIN_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	reverse_proxy server:8000
+}
