@@ -66,7 +66,8 @@ Garmin Connect ─▶ sync worker ─▶ raw JSON (metrics, activities)   ◀─
 1. **Sync.** The worker pulls daily metrics, activities (including per-second
    detail and lap splits), profile data and an Open-Meteo forecast for each
    account. "Today" is the user's own day, taken from the UTC offset in their
-   data, not the server's clock. Activities in the recent window are compared
+   data, not the server's clock. Days are fetched again when the watch has
+   uploaded since, so a day is only final once an upload follows it. Activities in the recent window are compared
    with Garmin's list on every sync, so edits are picked up and deletions
    removed. Profile snapshots (zones, race predictions, gear, devices) refresh
    once per day.

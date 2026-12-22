@@ -98,25 +98,30 @@ class SyncManager:
         with self._lock:
             return user_id in self._running or user_id in self._queued
 
-    def enqueue(self, user_id: int, force_reparse: bool = False) -> bool:
+    def enqueue(
+        self, user_id: int, force_reparse: bool = False, uploads_only: bool = False
+    ) -> bool:
         """Queue a sync for ``user_id``; no-op (False) if already queued/running.
 
         ``force_reparse`` rebuilds the typed tables from raw on the next sync,
-        ignoring incremental parse markers.
+        ignoring incremental parse markers. ``uploads_only`` (scheduled syncs)
+        re-fetches stored days only when a device has uploaded since.
         """
         with self._lock:
             if user_id in self._running or user_id in self._queued:
                 return False
             self._queued.add(user_id)
-        self._pool.submit(self._run, user_id, force_reparse)
+        self._pool.submit(self._run, user_id, force_reparse, uploads_only)
         return True
 
-    def _run(self, user_id: int, force_reparse: bool = False) -> None:
+    def _run(self, user_id: int, force_reparse: bool, uploads_only: bool) -> None:
         with self._lock:
             self._queued.discard(user_id)
             self._running.add(user_id)
         try:
-            self.sync_user(user_id, force_reparse=force_reparse)
+            self.sync_user(
+                user_id, force_reparse=force_reparse, uploads_only=uploads_only
+            )
         finally:
             with self._lock:
                 self._running.discard(user_id)
@@ -127,7 +132,7 @@ class SyncManager:
         """Run a sync for one account using its stored, decrypted creds.
 
         ``options`` pass through to ``sync_data`` (``types``, ``start``/``end``,
-        ``include_activities``, ``include_profile``, ``refresh_profile``): the
+        ``include_activities``, ``include_profile``, ``refresh_profile``, ``uploads_only``): the
         CLI's ``--type``/``--range`` syncs go through here too, so they log in,
         save tokens and record status exactly like a server sync. Returns the
         counts, or None when the account is skipped or the sync failed."""
@@ -372,4 +377,4 @@ class SyncManager:
         for i, user in enumerate(users):
             if i:
                 time.sleep(gap_min * 60)
-            self.enqueue(user["id"])
+            self.enqueue(user["id"], uploads_only=True)

@@ -144,36 +144,80 @@ def conn_utc_offset(conn: Any) -> timedelta | None:
     return user_utc_offset(_ConnPayloads(conn))
 
 
-def _fetch_local_date(fetched_at: str, offset: timedelta | None = None) -> date:
-    """The user's calendar date at the moment a fetch completed.
-
-    Naive timestamps (stored historically without a tz) were written from the
-    caller's wall clock, so they're already local. Offset timestamps are moved
-    to the user's ``offset``, or to the machine's zone when it is unknown.
-    """
-    dt = datetime.fromisoformat(fetched_at)
-    if dt.tzinfo is None:
-        return dt.date()
+def _local_date(moment: datetime, offset: timedelta | None) -> date:
+    """The user's calendar date at ``moment`` (the machine's when the offset is
+    unknown)."""
     if offset is None:
-        return dt.astimezone().date()
-    return (dt.astimezone(UTC) + offset).date()
+        return moment.astimezone().date()
+    return (moment.astimezone(UTC) + offset).date()
 
 
-def _nonfinal_dates(
-    stored: dict[str, str], offset: timedelta | None = None
-) -> set[str]:
-    """Calendar dates whose stored copy was fetched on (or before) that day.
+#: Garmin needs a moment to process an upload; a fetch sooner than this after one
+#: may still miss some of its data.
+_UPLOAD_SETTLE = timedelta(minutes=15)
 
-    Such days were captured while still in progress and are thus incomplete:
-    the next sync re-fetches them once their data has settled. The last of
-    these is the frontier the sync resumes from. "That day" is the user's
-    calendar (``offset``): judged in server time, a user west of UTC would see
-    an evening fetch of their today count as final, freezing a partial day.
+#: Days re-fetched once a day whatever the uploads say: catches Garmin's own late
+#: recalculations and a second device that uploads after the first.
+_SWEEP_DAYS = 3
+
+#: Furthest back an upload re-fetches, so one after months offline can't trigger
+#: thousands of calls. A watch does not keep all-day data for longer anyway.
+_MAX_REFETCH_DAYS = 14
+
+_UPLOAD_SEEN_KEY = "device_upload_seen"
+"""sync_state key: the newest device upload the previous sync knew of (UTC ISO)."""
+
+_REFETCH_FROM_KEY = "refetch_from:"
+"""sync_state key prefix, per data type: the first day the last captured upload
+left unfinished, so the next upload may still change it and every later day."""
+
+
+def _captured_upload(
+    upload: datetime | None, seen: datetime | None, now: datetime
+) -> datetime | None:
+    """The newest upload a sync starting at ``now`` certainly gets all data of.
+
+    That is the current one, unless Garmin may still be processing it: then the
+    one the previous sync saw. None when neither is known to have settled.
     """
-    return {
-        cal for cal, fetched in stored.items()
-        if _fetch_local_date(fetched, offset) <= date.fromisoformat(cal)
-    }
+    for candidate in (upload, seen):
+        if candidate is not None and candidate <= now - _UPLOAD_SETTLE:
+            return candidate
+    return None
+
+
+def _stale_dates(
+    stored: dict[str, str], *, offset: timedelta | None, today: date,
+    upload: datetime | None, refetch_from: date | None, refresh_now: bool,
+) -> set[str]:
+    """Stored calendar dates (``{date: fetched_at}``) that must be fetched again.
+
+    A day is not complete once it is over, only once the watch has uploaded
+    after it. So a copy is stale when an upload came in after it was fetched and
+    its day was still unfinished at the upload before that (``refetch_from``).
+    The last ``_SWEEP_DAYS`` days are also re-fetched on each new day.
+    ``refresh_now`` re-fetches today and yesterday regardless: a sync the user
+    asked for, or one that could not learn the upload time.
+    """
+    oldest = today - timedelta(days=_MAX_REFETCH_DAYS)
+    sweep_from = today - timedelta(days=_SWEEP_DAYS)
+    unfinished_from = max(refetch_from or sweep_from, oldest)
+    stale = set()
+    for cal, fetched_at in stored.items():
+        day = date.fromisoformat(cal)
+        if day < oldest:
+            continue
+        fetched = datetime.fromisoformat(fetched_at)
+        if (
+            (refresh_now and day >= today - timedelta(days=1))
+            or (sweep_from <= day < today and _local_date(fetched, offset) < today)
+            or (
+                upload is not None and day >= unfinished_from
+                and fetched < upload + _UPLOAD_SETTLE
+            )
+        ):
+            stale.add(cal)
+    return stale
 
 
 _PROFILE_HR_ZONES = "hr_zones"
@@ -256,6 +300,40 @@ class DataFetcher:
     def _ensure_logged_in(self) -> None:
         if not self.logged_in:
             self.login()
+
+    def last_upload(self, today: date) -> datetime | None:
+        """When a device last uploaded to Garmin, or None when unknown.
+
+        The newest of two sources, because the "last used" device need not be
+        the one that uploaded last: that device's own upload time, and the
+        account's last sync as stamped on today's daily summary.
+        """
+        self._ensure_logged_in()
+        found: list[datetime] = []
+        for name, read in (
+            ("device", self._device_upload),
+            ("daily summary", lambda: self._summary_upload(today)),
+        ):
+            self._pace()
+            try:
+                moment = read()
+            except Exception as exc:  # noqa: BLE001 - one source is enough
+                if _is_rate_limited(exc):
+                    raise
+                logger.warning("no upload time from the %s: %s", name, exc)
+                continue
+            if moment is not None:
+                found.append(moment)
+        return max(found, default=None)
+
+    def _device_upload(self) -> datetime | None:
+        millis = (self.client.get_device_last_used() or {}).get("lastUsedDeviceUploadTime")
+        return datetime.fromtimestamp(millis / 1000, UTC) if millis else None
+
+    def _summary_upload(self, today: date) -> datetime | None:
+        summary = self.client.get_user_summary(today.isoformat()) or {}
+        stamp = summary.get("lastSyncTimestampGMT")
+        return datetime.fromisoformat(stamp).replace(tzinfo=UTC) if stamp else None
 
     def fetch(self, data_type: DataType, calendar_date: str) -> dict:
         """Fetch one date for one data type, tagging the fetch time."""
@@ -607,25 +685,24 @@ class DataFetcher:
 
     def fetch_range(
         self, data_type: DataType, start: date, end: date, db: Database,
-        refetch: set[str] | None = None,
-    ) -> int:
+        refetch: set[str],
+    ) -> tuple[int, list[date]]:
         """Fetch one data type across [start, end], skipping stored dates.
 
-        Stored dates are skipped unless their copy is incomplete (in ``refetch``),
-        so a day fetched while still in progress gets re-fetched (and overwritten)
-        once its data settles. When ``refetch`` is None, every stored date is
-        skipped (pure incremental behavior). Returns the count of dates newly
-        fetched (including re-fetched incomplete days). A day that fails is
-        logged and skipped; a rate-limit error ends the sync instead (see
-        ``_is_rate_limited``).
+        Stored dates are skipped unless their copy is stale (in ``refetch``, see
+        ``_stale_dates``); those are fetched again and overwritten. Returns the
+        count of dates fetched and the stale dates that failed, whose old copy
+        is kept. A day that fails is logged and skipped; a rate-limit error ends
+        the sync instead (see ``_is_rate_limited``).
         """
         stored = db.stored_dates(data_type.name)
         fetched = 0
+        failed: list[date] = []
         day = start
         while day <= end:
             day_str = day.isoformat()
             already = day_str in stored
-            if already and (refetch is None or day_str not in refetch):
+            if already and day_str not in refetch:
                 logger.debug("Skipping %s %s (already stored)", data_type.name, day_str)
                 day += timedelta(days=1)
                 continue
@@ -643,8 +720,10 @@ class DataFetcher:
                 if _is_rate_limited(exc):
                     raise
                 logger.exception("Failed to fetch %s for %s", data_type.name, day_str)
+                if already:
+                    failed.append(day)
             day += timedelta(days=1)
-        return fetched
+        return fetched, failed
 
 
 def refresh_weather_forecast(db: Database, lat: float, lon: float) -> int:
@@ -693,6 +772,7 @@ def sync_data(
     refresh_profile: bool = False,
     parse: bool = True,
     full_reparse: bool = False,
+    uploads_only: bool = False,
 ) -> dict[str, int]:
     """Incremental sync of one or more data types from Garmin into Postgres.
 
@@ -708,6 +788,10 @@ def sync_data(
     predictions, gear, devices) on the first sync of the user's day only;
     ``refresh_profile`` forces it. After fetching, the newly stored raw
     metrics are parsed into ``daily_metrics`` (unless ``parse`` is False).
+    Stored days are fetched again when a device has uploaded since (see
+    ``_stale_dates``). Today and yesterday are fetched again on every sync
+    unless ``uploads_only`` is set, as the scheduled syncs do: without a new
+    upload there is nothing new to get, so those cost two calls, not one per type.
     Returns {type_name: dates_fetched} plus optional {"activities": count},
     {"activities_updated"/"activities_deleted": count} and the profile row
     counts when they were re-parsed.
@@ -729,19 +813,44 @@ def sync_data(
     selected_types = types or _configured_types(config)
     try:
         fetcher.login()
+        now = datetime.now(UTC)
+        upload = fetcher.last_upload(today)
+        seen = db.get_state(_UPLOAD_SEEN_KEY)
+        captured = _captured_upload(
+            upload, datetime.fromisoformat(seen) if seen else None, now
+        )
+        logger.info("last device upload: %s (captured up to: %s)", upload, captured)
         for data_type in selected_types:
-            # Resumes from the oldest still-incomplete day so each gets
-            # re-fetched once its data has settled.
-            nonfinal = _nonfinal_dates(db.stored_fetches(data_type.name), offset)
-            sync_start = _resolve_start_date(
-                db, data_type.name, configured_start, nonfinal or None, today
+            refetch_key = _REFETCH_FROM_KEY + data_type.name
+            refetch_from = db.get_state(refetch_key)
+            stale = _stale_dates(
+                db.stored_fetches(data_type.name), offset=offset, today=today,
+                upload=upload,
+                refetch_from=date.fromisoformat(refetch_from) if refetch_from else None,
+                refresh_now=not uploads_only or upload is None,
             )
-            dates = fetcher.fetch_range(data_type, sync_start, end, db, nonfinal)
+            # Resumes from the oldest stale day.
+            sync_start = _resolve_start_date(
+                db, data_type.name, configured_start, stale, today
+            )
+            dates, failed = fetcher.fetch_range(data_type, sync_start, end, db, stale)
+            # Everything before the captured upload's day is now complete, except
+            # days that failed or lie outside an explicit range: those keep the
+            # marker back, so the next sync tries them again.
+            if captured is not None:
+                missed = failed + [
+                    d for d in map(date.fromisoformat, stale) if not sync_start <= d <= end
+                ]
+                db.set_state(
+                    refetch_key, min([_local_date(captured, offset), *missed]).isoformat()
+                )
             counts[data_type.name] = dates
             logger.info(
                 "synced %s: fetched %d missing dates (%s to %s)",
                 data_type.name, dates, sync_start, end,
             )
+        if upload is not None:
+            db.set_state(_UPLOAD_SEEN_KEY, upload.isoformat())
         if include_activities:
             act_start = _resolve_activity_start(db, configured_start, freeze_days, end)
             synced = fetcher.fetch_activities(act_start, end, db)
@@ -967,14 +1076,14 @@ def mark_activities_finalized(
 
 def _resolve_start_date(
     db: Database, data_type: str, configured_start: date | None,
-    nonfinal: set[str] | None = None,
+    stale: set[str] | None = None,
     today: date | None = None,
 ) -> date:
-    """Earliest date to sync for a type: config > last incomplete > max + 1 > today."""
+    """Earliest date to sync for a type: config > oldest stale > max + 1 > today."""
     if configured_start:
         return configured_start
-    if nonfinal:
-        return min(date.fromisoformat(d) for d in nonfinal)
+    if stale:
+        return min(date.fromisoformat(d) for d in stale)
     max_stored = db.max_calendar_date(data_type)
     if max_stored:
         return date.fromisoformat(max_stored) + timedelta(days=1)
