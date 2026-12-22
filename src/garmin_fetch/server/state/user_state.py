@@ -226,15 +226,21 @@ class PgMemory:
         self._write(data)
         return len(data)
 
+    @classmethod
+    def clean_profile(cls, values: dict[str, Any]) -> dict[str, str]:
+        """A whole ``{key: value}`` profile, validated; raises ``ValueError``."""
+        clean = cls._clean_values(values)
+        if len(clean) > _MAX_FACTS:
+            raise cls._cap_error(clean)
+        return clean
+
     def replace(self, values: dict[str, Any]) -> int:
         """Overwrite the whole profile from ``{key: value}``; returns the count.
 
         The Settings editor's save. A fact whose value is unchanged keeps its
         date; new or edited ones are stamped today. Rejected past the cap.
         """
-        clean = self._clean_values(values)
-        if len(clean) > _MAX_FACTS:
-            raise self._cap_error(clean)
+        clean = self.clean_profile(values)
         old = self.get()
         today = self._today()
         self._write({
@@ -262,12 +268,18 @@ class PgPrinciples:
     def get(self) -> str:
         return (self._state.get(self._user_id, _KEY_PRINCIPLES) or "").strip()
 
-    def set(self, text: str) -> None:
-        text = (text or "").strip()
+    @staticmethod
+    def clean(text: str) -> str:
+        """The text as it would be stored; raises ``ValueError`` if too long."""
+        text = text.strip()
         if len(text) > _MAX_PRINCIPLES:
             raise ValueError(
                 f"training principles must be at most {_MAX_PRINCIPLES} characters"
             )
+        return text
+
+    def set(self, text: str) -> None:
+        text = self.clean(text)
         if text:
             self._state.set(self._user_id, _KEY_PRINCIPLES, text)
         else:

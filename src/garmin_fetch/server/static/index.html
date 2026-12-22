@@ -969,6 +969,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let token = localStorage.getItem("garmin_token") || "";
 let mfaChallenge = null;
 
+// The server's error text. Field validation errors arrive as a list of
+// {loc: ["body", field, ...], msg}.
+function errorText(data, status) {
+  const d = data.detail;
+  if (Array.isArray(d)) return d.map((e) => e.loc.slice(1).join(".") + ": " + e.msg).join("; ");
+  return d || ("HTTP " + status);
+}
+
 function api(path, body, method) {
   const opts = { method: method || "POST", headers: { "Content-Type": "application/json" } };
   if (token) opts.headers["Authorization"] = "Bearer " + token;
@@ -984,7 +992,7 @@ function api(path, body, method) {
       }
       throw new Error(data.detail || "Session expired. Please sign in again.");
     }
-    if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
+    if (!r.ok) throw new Error(errorText(data, r.status));
     return data;
   });
 }
@@ -1633,7 +1641,7 @@ async function ask() {
     }
     if (!res.ok) {
       const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || ("HTTP " + res.status));
+      throw new Error(errorText(errJson, res.status));
     }
 
     const contentType = res.headers.get("content-type") || "";
@@ -4007,29 +4015,32 @@ async function relinkGarmin() {
 
 // Preferences save as soon as a field changes (text fields on blur/Enter), each
 // with its own "Saved ✓" — there is no separate Save button.
-async function saveConfigField(key, value, fieldId) {
+async function saveConfigField(fields, fieldId) {
   const el = document.querySelector('[data-saved-for="' + fieldId + '"]');
   try {
-    await api("/auth/config", { [key]: value }, "PUT");
+    await api("/auth/config", fields, "PUT");
     flashSaved(el);
   } catch (e) { flashSaved(el, e.message); }
 }
 
 function wireConfigAutosave() {
-  const text = (id, key) => {
+  const text = (id, fields) => {
     const el = $(id);
-    el.addEventListener("change", () => saveConfigField(key, el.value, id));
+    el.addEventListener("change", () => saveConfigField(fields(), id));
     el.addEventListener("keydown", (e) => { if (e.key === "Enter") el.blur(); });
   };
-  text("cfg-home-city", "home_city");
-  text("cfg-home-country", "home_country");
+  // A country only means something with its city, so it is saved along with it.
+  text("cfg-home-city", () => ({ home_city: $("cfg-home-city").value }));
+  text("cfg-home-country", () => ({
+    home_city: $("cfg-home-city").value, home_country: $("cfg-home-country").value,
+  }));
   $("cfg-reasoning").addEventListener("change", () =>
-    saveConfigField("reasoning_effort", $("cfg-reasoning").value, "cfg-reasoning"));
+    saveConfigField({ reasoning_effort: $("cfg-reasoning").value }, "cfg-reasoning"));
   // The checkbox grid is rebuilt on every load, so listen on its container.
   $("cfg-excluded").addEventListener("change", () => {
     const excluded = Array.from(document.querySelectorAll("#cfg-excluded input:checked"))
       .map((cb) => cb.value);
-    saveConfigField("excluded_data_types", excluded, "cfg-excluded");
+    saveConfigField({ excluded_data_types: excluded }, "cfg-excluded");
   });
 }
 

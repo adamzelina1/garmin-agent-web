@@ -120,6 +120,13 @@ class UserStore:
         with self._pool.connection() as conn:
             conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
 
+    def delete_unconfirmed(self, email: str) -> None:
+        """Drop a signup that never finished binding Garmin, if there is one."""
+        with self._pool.connection() as conn:
+            conn.execute(
+                "DELETE FROM users WHERE email = %s AND NOT confirmed", (email,)
+            )
+
     def set_garmin_creds(
         self,
         user_id: int,
@@ -137,32 +144,13 @@ class UserStore:
                 (garmin_cred_enc, tokens_enc, garmin_email, user_id),
             )
 
-    def confirm(self, user_id: int) -> None:
+    def confirm(self, user_id: int) -> bool:
+        """Mark the Garmin bind known-good; False if the account is gone."""
         with self._pool.connection() as conn:
-            conn.execute(
+            return conn.execute(
                 "UPDATE users SET confirmed = TRUE WHERE id = %s",
                 (user_id,),
-            )
-
-    def reset_signup(
-        self,
-        user_id: int,
-        *,
-        email: str,
-        password_hash: str,
-        garmin_email: str,
-        garmin_cred_enc: str,
-    ) -> None:
-        """Re-bind an unconfirmed account so a failed/expired MFA attempt can
-        be retried (used by re-registration)."""
-        with self._pool.connection() as conn:
-            conn.execute(
-                "UPDATE users SET email = %s, password_hash = %s, garmin_email = %s, "
-                "garmin_cred_enc = %s, tokens_enc = NULL, confirmed = FALSE, "
-                "sync_error = NULL, sync_fail_count = 0, rate_limit_until = NULL "
-                "WHERE id = %s",
-                (email, password_hash, garmin_email, garmin_cred_enc, user_id),
-            )
+            ).rowcount > 0
 
     def set_sync_status(
         self,
@@ -335,23 +323,16 @@ class AuthService:
             raise AuthError(409, "an account with this email already exists")
 
         cred_enc = self.encryptor.encrypt(garmin_password)
-        if existing:
-            # An unconfirmed account (a signup abandoned at the MFA step): adopt it.
-            user_id = existing["id"]
-            self.store.reset_signup(
-                user_id,
-                email=email,
-                password_hash=hash_password(password),
-                garmin_email=garmin_email.strip(),
-                garmin_cred_enc=cred_enc,
-            )
-        else:
-            user_id = self.store.create(
-                email=email,
-                password_hash=hash_password(password),
-                garmin_email=garmin_email.strip(),
-                garmin_cred_enc=cred_enc,
-            )
+        # A signup abandoned at the MFA step may have been someone else's, so it
+        # is replaced by a new account rather than reused: the new id leaves its
+        # JWTs and pending MFA challenge pointing at nothing.
+        self.store.delete_unconfirmed(email)
+        user_id = self.store.create(
+            email=email,
+            password_hash=hash_password(password),
+            garmin_email=garmin_email.strip(),
+            garmin_cred_enc=cred_enc,
+        )
 
         try:
             client, needs_mfa = self._garmin_login(garmin_email, garmin_password)
@@ -494,14 +475,18 @@ class AuthService:
         """Store the verified credentials + fresh tokens and mark the bind good.
 
         Any sync error/backoff on the account belonged to the previous
-        credentials, so it is cleared.
+        credentials, so it is cleared. Fails if a newer signup for the same
+        email replaced the account while this login was in flight.
         """
+        if not self.store.confirm(user_id):
+            raise AuthError(
+                409, "this sign-up was replaced by a newer one — please sign in or register again"
+            )
         tokens = client.client.dumps()
         self.store.set_garmin_creds(
             user_id, cred_enc, self.encryptor.encrypt(tokens),
             garmin_email=garmin_email,
         )
-        self.store.confirm(user_id)
         self.store.set_sync_status(
             user_id, error=None, fail_count=0, rate_limit_until=None
         )
@@ -597,11 +582,12 @@ class AuthService:
         if home_city is not None or home_country is not None:
             from .geocode import GeocodeError, geocode
 
-            if home_city is None:
+            home_city, home_country = (home_city or "").strip(), (home_country or "").strip()
+            if home_country and not home_city:
                 raise AuthError(400, "city is required to set a home location")
-            if home_city.strip():
+            if home_city:
                 try:
-                    found = geocode(home_city, home_country or "")
+                    found = geocode(home_city, home_country)
                 except GeocodeError as exc:
                     raise AuthError(400, str(exc)) from exc
                 resolved_lat = str(found["lat"])

@@ -1191,14 +1191,14 @@ def build_hr_zones(db: Any) -> dict[str, int]:
 # ``user_profile`` (profile_type='power_zones'); the projection below replaces
 # the whole ``power_zones`` table with one row per sport. Zone N spans
 # ``zoneN_floor`` up to (but not including) ``zoneN+1_floor``; the last zone
-# runs to the functional threshold power.
+# is open-ended.
 
 
 def parse_power_zones(payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Project the power-zones payload into per-sport zone-range rows.
 
     Mirrors ``parse_hr_zones``: one row per sport; zone N = [floor_N,
-    floor_(N+1)) for N < 7, zone 7 = [floor, functional_threshold_power].
+    floor_(N+1)) for N < 7; zone 7 has no upper limit, so its max is None.
     A sport with no numeric floors yields no row.
     """
     rows: list[dict[str, Any]] = []
@@ -1222,9 +1222,9 @@ def parse_power_zones(payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lo = floors[n - 1]
             if not isinstance(lo, (int, float)):
                 continue
-            hi = ftp if n == 7 else (
+            hi = (
                 floors[n] - 1
-                if isinstance(floors[n], (int, float)) and n < 7
+                if n < 7 and isinstance(floors[n], (int, float))
                 else None
             )
             row[f"zone{n}_min"] = lo

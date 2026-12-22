@@ -187,7 +187,7 @@ _TABLE_NOTES: dict[str, str] = {
     ),
     "power_zones": (
         "configured power zones (watts) + functional threshold power, one row per "
-        "sport; current snapshot"
+        "sport; zone7_max is NULL (no upper limit); current snapshot"
     ),
     "race_predictions": "single current-fitness snapshot of 5k/10k/half/marathon finish times",
     "gear": "one row per equipment item (type, name, cumulative distance, activity count, retired); current snapshot",

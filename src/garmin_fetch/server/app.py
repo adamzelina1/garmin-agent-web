@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -316,6 +316,10 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
     mfa_limit = RateLimiter(10, 10 * 60)
     relink_limit = RateLimiter(5, 60 * 60)
 
+    @app.exception_handler(AuthError)
+    def auth_error(_request: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
     # -- dependencies ---------------------------------------------------------
 
     def get_user(request: Request, authorization: str | None = Header(None)) -> dict:
@@ -323,10 +327,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(401, "missing bearer token")
         token = authorization.split(" ", 1)[1].strip()
-        try:
-            return auth.current_user(token)
-        except AuthError as exc:
-            raise HTTPException(exc.status_code, exc.detail) from exc
+        return auth.current_user(token)
 
     # -- frontend -------------------------------------------------------------
 
@@ -343,15 +344,12 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             raise HTTPException(403, "sign-ups are disabled on this server")
         _limit(signup_limit, _client_ip(request), "sign-up attempts")
         _limit(signup_total, "all", "sign-ups on this server right now")
-        try:
-            return auth.register(
-                email=body.email,
-                password=body.password,
-                garmin_email=body.garmin_email,
-                garmin_password=body.garmin_password,
-            )
-        except AuthError as exc:
-            raise HTTPException(exc.status_code, exc.detail) from exc
+        return auth.register(
+            email=body.email,
+            password=body.password,
+            garmin_email=body.garmin_email,
+            garmin_password=body.garmin_password,
+        )
 
     @app.post("/auth/register/mfa")
     def register_mfa(body: RegisterMFARequest, request: Request) -> dict[str, Any]:
@@ -360,10 +358,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         response of ``POST /auth/register``."""
         auth: AuthService = request.app.state.auth
         _limit(mfa_limit, _client_ip(request), "verification attempts")
-        try:
-            return auth.confirm_mfa(challenge=body.challenge, code=body.code)
-        except AuthError as exc:
-            raise HTTPException(exc.status_code, exc.detail) from exc
+        return auth.confirm_mfa(challenge=body.challenge, code=body.code)
 
     @app.post("/auth/login")
     def login(body: LoginRequest, request: Request) -> dict[str, Any]:
@@ -384,7 +379,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         except AuthError as exc:
             if exc.status_code == 401:
                 login_limit.record(key)
-            raise HTTPException(exc.status_code, exc.detail) from exc
+            raise
 
     @app.post("/auth/garmin")
     def relink_garmin(
@@ -395,14 +390,11 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         are finished through ``POST /auth/register/mfa`` like a signup."""
         auth: AuthService = request.app.state.auth
         _limit(relink_limit, str(user["id"]), "Garmin re-link attempts")
-        try:
-            return auth.relink_garmin(
-                user,
-                garmin_email=body.garmin_email or "",
-                garmin_password=body.garmin_password,
-            )
-        except AuthError as exc:
-            raise HTTPException(exc.status_code, exc.detail) from exc
+        return auth.relink_garmin(
+            user,
+            garmin_email=body.garmin_email or "",
+            garmin_password=body.garmin_password,
+        )
 
     @app.get("/auth/me")
     def me(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
@@ -451,25 +443,26 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             kwargs["sync_start_date"] = body.sync_start_date
         if body.reasoning_effort is not None:
             kwargs["reasoning_effort"] = body.reasoning_effort
-        # Training principles live in ``user_state`` (not the users table), so
-        # they are written separately. Validate them before the config save so a
-        # rejected value never leaves the request half-applied.
+        # Principles and memory live in ``user_state`` (not the users table), so
+        # they are written separately. Both are checked first, and the config save
+        # checks its own fields before writing, so a rejected value never leaves
+        # the request half-applied.
+        try:
+            if body.training_principles is not None:
+                PgPrinciples.clean(body.training_principles)
+            if body.memory is not None:
+                PgMemory.clean_profile(body.memory)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        auth.save_user_config(user["id"], **kwargs)
+        state: UserState = request.app.state.state
         if body.training_principles is not None:
-            state: UserState = request.app.state.state
-            try:
-                PgPrinciples(state, user["id"]).set(body.training_principles)
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
+            PgPrinciples(state, user["id"]).set(body.training_principles)
         # Long-term memory is edited here as a whole-profile replace of
         # {key: value} (the same store the agent writes through), with the fact
         # cap enforced; unchanged facts keep their saved date.
         if body.memory is not None:
-            state: UserState = request.app.state.state
-            try:
-                PgMemory(state, user["id"]).replace(body.memory)
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
-        auth.save_user_config(user["id"], **kwargs)
+            PgMemory(state, user["id"]).replace(body.memory)
         return {"status": "ok"}
 
     # -- sync -----------------------------------------------------------------
