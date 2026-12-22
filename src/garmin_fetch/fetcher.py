@@ -795,6 +795,82 @@ def refresh_weather_forecast(db: Database, lat: float, lon: float) -> int:
     return db.replace_weather_forecast(rows)
 
 
+def _parse_stored(
+    db: Database, types: list[DataType], counts: dict[str, int],
+    refreshed: list[str], *, today: date, include_activities: bool,
+    include_profile: bool, full_reparse: bool,
+) -> None:
+    """Parse the raw rows stored since the last pass and rebuild the derived
+    metrics, adding the row counts to ``counts``. Profile tables are rebuilt only
+    when a snapshot was ``refreshed`` (or on a full re-parse)."""
+    from .parser import (
+        build_activity_details,
+        build_activity_splits,
+        build_activity_summaries,
+        build_activity_weather,
+        build_daily_rows,
+        build_devices,
+        build_gear,
+        build_hr_zones,
+        build_power_zones,
+        build_race_predictions,
+    )
+
+    parsed = build_daily_rows(db, [t.name for t in types], force=full_reparse)
+    logger.info(
+        "parsed %d date/type rows into daily_metrics (%s).",
+        sum(parsed.values()), ", ".join(parsed) or "none",
+    )
+    if include_activities:
+        act_parsed = build_activity_summaries(db, force=full_reparse)
+        detail_parsed = build_activity_details(db, force=full_reparse)
+        weather_parsed = build_activity_weather(db, force=full_reparse)
+        splits_parsed = build_activity_splits(db, force=full_reparse)
+        logger.info(
+            "parsed %d activities into activity_summaries (+ %d detail "
+            "series, %d with weather, %d with splits) across %.0f ticks.",
+            act_parsed.get("activities", 0),
+            detail_parsed.get("activities", 0),
+            weather_parsed.get("activities", 0),
+            splits_parsed.get("activities", 0),
+            detail_parsed.get("series", 0),
+        )
+    if refreshed or (include_profile and full_reparse):
+        zone_parsed = build_hr_zones(db)
+        counts["hr_zones"] = zone_parsed.get("hr_zones", 0)
+        race_parsed = build_race_predictions(db)
+        counts["race_predictions"] = race_parsed.get("race_predictions", 0)
+        gear_parsed = build_gear(db)
+        counts["gear"] = gear_parsed.get("gear", 0)
+        power_parsed = build_power_zones(db)
+        counts["power_zones"] = power_parsed.get("power_zones", 0)
+        device_parsed = build_devices(db)
+        counts["devices"] = device_parsed.get("devices", 0)
+        logger.info(
+            "parsed %d sport(s) into hr_zones, %d row(s) into "
+            "race_predictions, %d item(s) into gear, %d sport(s) into "
+            "power_zones, and %d device(s) into devices.",
+            zone_parsed.get("hr_zones", 0),
+            race_parsed.get("race_predictions", 0),
+            gear_parsed.get("gear", 0),
+            power_parsed.get("power_zones", 0),
+            device_parsed.get("devices", 0),
+        )
+    # Derived daily metrics (ACWR, running ACWR, gait drift, ...) are
+    # recomputed from the now-parsed tables once per sync and stored
+    # for the AI agent.
+    from .derived import build_derived
+
+    derived = build_derived(db, today=today)
+    counts.update(derived)
+    logger.info(
+        "rebuilt derived metrics: acwr %s, run_acwr %s, %s rows",
+        derived.get("acwr", 0),
+        derived.get("running_acwr", 0),
+        derived.get("derived", 0),
+    )
+
+
 def sync_data(
     *,
     config: dict[str, Any],
@@ -822,8 +898,9 @@ def sync_data(
     rolling window (new, edited and deleted ones). If ``include_profile``
     (default True), refreshes the profile snapshots (HR/power zones, race
     predictions, gear, devices) on the first sync of the user's day only, each
-    on its own (see ``DataFetcher.refresh_profile``); ``refresh_profile`` forces it. After fetching, the newly stored raw
-    metrics are parsed into ``daily_metrics`` (unless ``parse`` is False).
+    on its own (see ``DataFetcher.refresh_profile``); ``refresh_profile``
+    forces it. After fetching, the newly stored raw metrics are parsed into ``daily_metrics`` (unless ``parse`` is False), also
+    when the fetching was cut short; its error is raised after that.
     Stored days are fetched again when a device has uploaded since (see
     ``_stale_dates``). Today and yesterday are fetched again on every sync
     unless ``uploads_only`` is set, as the scheduled syncs do: without a new
@@ -847,136 +924,89 @@ def sync_data(
 
     counts: dict[str, int] = {}
     selected_types = types or _configured_types(config)
+    #: Profile snapshots newly stored by this sync.
+    refreshed: list[str] = []
+    #: What ended the fetching early (a rate limit, usually).
+    stopped: Exception | None = None
     try:
         fetcher.login()
-        now = datetime.now(UTC)
-        upload = fetcher.last_upload(today)
-        seen = db.get_state(_UPLOAD_SEEN_KEY)
-        captured = _captured_upload(
-            upload, datetime.fromisoformat(seen) if seen else None, now
-        )
-        logger.info("last device upload: %s (captured up to: %s)", upload, captured)
-        for data_type in selected_types:
-            refetch_key = _REFETCH_FROM_KEY + data_type.name
-            refetch_from = db.get_state(refetch_key)
-            stale = _stale_dates(
-                db.stored_fetches(data_type.name), offset=offset, today=today,
-                upload=upload,
-                refetch_from=date.fromisoformat(refetch_from) if refetch_from else None,
-                refresh_now=not uploads_only or upload is None,
+        try:
+            now = datetime.now(UTC)
+            upload = fetcher.last_upload(today)
+            seen = db.get_state(_UPLOAD_SEEN_KEY)
+            captured = _captured_upload(
+                upload, datetime.fromisoformat(seen) if seen else None, now
             )
-            # Resumes from the oldest stale day.
-            sync_start = _resolve_start_date(
-                db, data_type.name, configured_start, stale, today
-            )
-            dates, failed = fetcher.fetch_range(data_type, sync_start, end, db, stale)
-            # Everything before the captured upload's day is now complete, except
-            # days that failed or lie outside an explicit range: those keep the
-            # marker back, so the next sync tries them again.
-            if captured is not None:
-                missed = failed + [
-                    d for d in map(date.fromisoformat, stale) if not sync_start <= d <= end
-                ]
-                db.set_state(
-                    refetch_key, min([_local_date(captured, offset), *missed]).isoformat()
+            logger.info("last device upload: %s (captured up to: %s)", upload, captured)
+            for data_type in selected_types:
+                refetch_key = _REFETCH_FROM_KEY + data_type.name
+                refetch_from = db.get_state(refetch_key)
+                stale = _stale_dates(
+                    db.stored_fetches(data_type.name), offset=offset, today=today,
+                    upload=upload,
+                    refetch_from=date.fromisoformat(refetch_from) if refetch_from else None,
+                    refresh_now=not uploads_only or upload is None,
                 )
-            counts[data_type.name] = dates
-            logger.info(
-                "synced %s: fetched %d missing dates (%s to %s)",
-                data_type.name, dates, sync_start, end,
-            )
-        if upload is not None:
-            db.set_state(_UPLOAD_SEEN_KEY, upload.isoformat())
-        if include_activities:
-            act_start = _resolve_activity_start(db, configured_start, freeze_days, end)
-            synced = fetcher.fetch_activities(act_start, end, db)
-            counts["activities"] = synced["new"]
-            if synced["updated"]:
-                counts["activities_updated"] = synced["updated"]
-            if synced["deleted"]:
-                counts["activities_deleted"] = synced["deleted"]
-            mark_activities_finalized(db, end, freeze_days, act_start)
-            logger.info(
-                "synced activities: %d new, %d updated, %d deleted (%s to %s)",
-                synced["new"], synced["updated"], synced["deleted"], act_start, end,
-            )
-            weather_count = fetcher.backfill_activity_weather(db)
-            if weather_count:
-                logger.info("backfilled weather for %d activity(ies)", weather_count)
-            splits_count = fetcher.backfill_activity_splits(db)
-            if splits_count:
-                logger.info("backfilled splits for %d activity(ies)", splits_count)
-        refreshed: list[str] = []
-        if include_profile:
-            fetcher.refresh_profile(db, today, refreshed, force=refresh_profile)
-            logger.info("synced user profile: %s", ", ".join(refreshed) or "nothing new")
-        if parse:
-            from .parser import (
-                build_activity_details,
-                build_activity_splits,
-                build_activity_summaries,
-                build_activity_weather,
-                build_daily_rows,
-                build_devices,
-                build_gear,
-                build_hr_zones,
-                build_power_zones,
-                build_race_predictions,
-            )
-
-            parsed = build_daily_rows(db, [t.name for t in selected_types], force=full_reparse)
-            logger.info(
-                "parsed %d date/type rows into daily_metrics (%s).",
-                sum(parsed.values()), ", ".join(parsed) or "none",
-            )
+                # Resumes from the oldest stale day.
+                sync_start = _resolve_start_date(
+                    db, data_type.name, configured_start, stale, today
+                )
+                dates, failed = fetcher.fetch_range(data_type, sync_start, end, db, stale)
+                # Everything before the captured upload's day is now complete, except
+                # days that failed or lie outside an explicit range: those keep the
+                # marker back, so the next sync tries them again.
+                if captured is not None:
+                    missed = failed + [
+                        d for d in map(date.fromisoformat, stale) if not sync_start <= d <= end
+                    ]
+                    db.set_state(
+                        refetch_key, min([_local_date(captured, offset), *missed]).isoformat()
+                    )
+                counts[data_type.name] = dates
+                logger.info(
+                    "synced %s: fetched %d missing dates (%s to %s)",
+                    data_type.name, dates, sync_start, end,
+                )
+            if upload is not None:
+                db.set_state(_UPLOAD_SEEN_KEY, upload.isoformat())
             if include_activities:
-                act_parsed = build_activity_summaries(db, force=full_reparse)
-                detail_parsed = build_activity_details(db, force=full_reparse)
-                weather_parsed = build_activity_weather(db, force=full_reparse)
-                splits_parsed = build_activity_splits(db, force=full_reparse)
+                act_start = _resolve_activity_start(db, configured_start, freeze_days, end)
+                synced = fetcher.fetch_activities(act_start, end, db)
+                counts["activities"] = synced["new"]
+                if synced["updated"]:
+                    counts["activities_updated"] = synced["updated"]
+                if synced["deleted"]:
+                    counts["activities_deleted"] = synced["deleted"]
+                mark_activities_finalized(db, end, freeze_days, act_start)
                 logger.info(
-                    "parsed %d activities into activity_summaries (+ %d detail "
-                    "series, %d with weather, %d with splits) across %.0f ticks.",
-                    act_parsed.get("activities", 0),
-                    detail_parsed.get("activities", 0),
-                    weather_parsed.get("activities", 0),
-                    splits_parsed.get("activities", 0),
-                    detail_parsed.get("series", 0),
+                    "synced activities: %d new, %d updated, %d deleted (%s to %s)",
+                    synced["new"], synced["updated"], synced["deleted"], act_start, end,
                 )
-            if refreshed or (include_profile and full_reparse):
-                zone_parsed = build_hr_zones(db)
-                counts["hr_zones"] = zone_parsed.get("hr_zones", 0)
-                race_parsed = build_race_predictions(db)
-                counts["race_predictions"] = race_parsed.get("race_predictions", 0)
-                gear_parsed = build_gear(db)
-                counts["gear"] = gear_parsed.get("gear", 0)
-                power_parsed = build_power_zones(db)
-                counts["power_zones"] = power_parsed.get("power_zones", 0)
-                device_parsed = build_devices(db)
-                counts["devices"] = device_parsed.get("devices", 0)
-                logger.info(
-                    "parsed %d sport(s) into hr_zones, %d row(s) into "
-                    "race_predictions, %d item(s) into gear, %d sport(s) into "
-                    "power_zones, and %d device(s) into devices.",
-                    zone_parsed.get("hr_zones", 0),
-                    race_parsed.get("race_predictions", 0),
-                    gear_parsed.get("gear", 0),
-                    power_parsed.get("power_zones", 0),
-                    device_parsed.get("devices", 0),
+                weather_count = fetcher.backfill_activity_weather(db)
+                if weather_count:
+                    logger.info("backfilled weather for %d activity(ies)", weather_count)
+                splits_count = fetcher.backfill_activity_splits(db)
+                if splits_count:
+                    logger.info("backfilled splits for %d activity(ies)", splits_count)
+            if include_profile:
+                fetcher.refresh_profile(db, today, refreshed, force=refresh_profile)
+                logger.info("synced user profile: %s", ", ".join(refreshed) or "nothing new")
+        except Exception as exc:  # noqa: BLE001 - re-raised once the data is parsed
+            logger.warning("fetching stopped early, parsing what is stored: %s", exc)
+            stopped = exc
+        if parse:
+            try:
+                _parse_stored(
+                    db, selected_types, counts, refreshed, today=today,
+                    include_activities=include_activities,
+                    include_profile=include_profile, full_reparse=full_reparse,
                 )
-            # Derived daily metrics (ACWR, running ACWR, gait drift, ...) are
-            # recomputed from the now-parsed tables once per sync and stored
-            # for the AI agent.
-            from .derived import build_derived
-
-            derived = build_derived(db, today=today)
-            counts.update(derived)
-            logger.info(
-                "rebuilt derived metrics: acwr %s, run_acwr %s, %s rows",
-                derived.get("acwr", 0),
-                derived.get("running_acwr", 0),
-                derived.get("derived", 0),
-            )
+            except Exception:
+                if stopped is None:
+                    raise
+                logger.exception("parsing after the interrupted fetch failed too")
+        if stopped is not None:
+            raise stopped
         if types is None and start is None:
             # Config-driven full sync only: apply the account's start-date and
             # exclusion choices to already-stored data, so changing them in the
