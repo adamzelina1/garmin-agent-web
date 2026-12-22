@@ -9,7 +9,9 @@ from typing import Any, Callable
 
 from garminconnect import (
     Garmin,
+    GarminConnectAuthenticationError,
     GarminConnectConnectionError,
+    GarminConnectNotFoundError,
     GarminConnectTooManyRequestsError,
 )
 
@@ -235,8 +237,8 @@ _PROFILE_POWER_ZONES = "power_zones"
 _PROFILE_DEVICES = "devices"
 """user_profile key for the current device list (+ per-device settings)."""
 
-_PROFILE_FETCHED_KEY = "profile_fetched_on"
-"""sync_state key: the user-local date the profile snapshots were last fetched.
+_PROFILE_FETCHED_KEY = "profile_fetched_on:"
+"""sync_state key prefix, per snapshot: the user-local date it was last fetched.
 
 HR/power zones, race predictions, gear and devices change rarely but cost ~11
 Garmin calls, so they're refreshed on the first sync of each day only.
@@ -613,6 +615,40 @@ class DataFetcher:
         logger.info("Stored device snapshot (%d device(s))", len(merged))
         return True
 
+    def refresh_profile(
+        self, db: Database, today: date, refreshed: list[str], *, force: bool = False
+    ) -> None:
+        """Fetch each profile snapshot not yet fetched on ``today`` (all of them
+        with ``force``), adding the ones stored to ``refreshed``.
+
+        The snapshots are independent extras: one that fails keeps its previous
+        copy and is tried again on the next sync, without holding up the others
+        or the sync. One Garmin has nothing for (404) is done for the day. Only
+        a rate limit or a rejected login is raised, as every later call would
+        fail the same way.
+        """
+        for name, fetch in (
+            (_PROFILE_HR_ZONES, self.fetch_profile),
+            (_PROFILE_RACE_PREDICTIONS, self.fetch_race_predictions),
+            (_PROFILE_GEAR, self.fetch_gear),
+            (_PROFILE_POWER_ZONES, self.fetch_power_zones),
+            (_PROFILE_DEVICES, self.fetch_devices),
+        ):
+            key = _PROFILE_FETCHED_KEY + name
+            if not force and db.get_state(key) == today.isoformat():
+                continue
+            try:
+                if fetch(db):
+                    refreshed.append(name)
+            except GarminConnectNotFoundError:
+                logger.info("Garmin has no %s for this account", name)
+            except Exception as exc:
+                if isinstance(exc, GarminConnectAuthenticationError) or _is_rate_limited(exc):
+                    raise
+                logger.warning("couldn't fetch %s, retrying next sync: %s", name, exc)
+                continue
+            db.set_state(key, today.isoformat())
+
     def _fetch_activity_splits(self, activity_id: int, db: Database) -> bool:
         """Best-effort: fetch and store one activity's splits payload.
 
@@ -785,8 +821,8 @@ def sync_data(
     ``include_activities`` (default True), also syncs activities for the
     rolling window (new, edited and deleted ones). If ``include_profile``
     (default True), refreshes the profile snapshots (HR/power zones, race
-    predictions, gear, devices) on the first sync of the user's day only;
-    ``refresh_profile`` forces it. After fetching, the newly stored raw
+    predictions, gear, devices) on the first sync of the user's day only, each
+    on its own (see ``DataFetcher.refresh_profile``); ``refresh_profile`` forces it. After fetching, the newly stored raw
     metrics are parsed into ``daily_metrics`` (unless ``parse`` is False).
     Stored days are fetched again when a device has uploaded since (see
     ``_stale_dates``). Today and yesterday are fetched again on every sync
@@ -870,24 +906,10 @@ def sync_data(
             splits_count = fetcher.backfill_activity_splits(db)
             if splits_count:
                 logger.info("backfilled splits for %d activity(ies)", splits_count)
-        profile_due = include_profile and (
-            refresh_profile
-            or db.get_state(_PROFILE_FETCHED_KEY) != today.isoformat()
-        )
-        if profile_due:
-            fetcher.fetch_profile(db)
-            fetcher.fetch_race_predictions(db)
-            fetcher.fetch_gear(db)
-            fetcher.fetch_power_zones(db)
-            fetcher.fetch_devices(db)
-            # Only once every snapshot is in: a failure retries next sync.
-            db.set_state(_PROFILE_FETCHED_KEY, today.isoformat())
-            logger.info(
-                "synced user profile: heart-rate zones + race predictions + gear "
-                "+ power zones + devices"
-            )
-        elif include_profile:
-            logger.info("user profile already refreshed today (%s); skipping", today)
+        refreshed: list[str] = []
+        if include_profile:
+            fetcher.refresh_profile(db, today, refreshed, force=refresh_profile)
+            logger.info("synced user profile: %s", ", ".join(refreshed) or "nothing new")
         if parse:
             from .parser import (
                 build_activity_details,
@@ -921,7 +943,7 @@ def sync_data(
                     splits_parsed.get("activities", 0),
                     detail_parsed.get("series", 0),
                 )
-            if profile_due or (include_profile and full_reparse):
+            if refreshed or (include_profile and full_reparse):
                 zone_parsed = build_hr_zones(db)
                 counts["hr_zones"] = zone_parsed.get("hr_zones", 0)
                 race_parsed = build_race_predictions(db)
