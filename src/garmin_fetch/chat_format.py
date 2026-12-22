@@ -50,6 +50,57 @@ def strip_leaked_tool_call(text: str) -> tuple[str, bool]:
     return (f"{head}\n\n{tail}" if head and tail else head or tail), True
 
 
+#: A ``<`` that may open a tag (or a leaked call), as opposed to "5 < 6". At the
+#: end of the text so far it counts too: the next characters decide.
+_TAG_START = re.compile(r"<(?=[/|｜A-Za-z_]|\s*[|｜]|\s*$)")
+#: A tag still open after this many characters is plain text.
+_MAX_TAG = 200
+
+
+class AnswerStream:
+    """One model response's text, released as it arrives.
+
+    ``feed`` returns the part of the text that is safe to show so far. A tag is
+    held back until it is complete, so a chart marker never shows half-written
+    and a leaked tool call (see :func:`strip_leaked_tool_call`) is caught before
+    it reaches the screen; ``leaked`` is then set and nothing more is released.
+    """
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.leaked = False
+        self._sent = 0
+
+    def _safe_end(self) -> int:
+        for match in _TAG_START.finditer(self.text, self._sent):
+            start = match.start()
+            close = self.text.find(">", start)
+            tag = self.text[start:close + 1 if close >= 0 else len(self.text)]
+            if close < 0 and len(tag) <= _MAX_TAG and "\n" not in tag:
+                return start
+            line = self.text.rfind("\n", 0, start) + 1
+            if _PSEUDO_CALL.match(self.text, line) and not tag.startswith(_ANSWER_MARKERS):
+                return start  # maybe the start of a leaked call; ``finish`` decides
+        return len(self.text)
+
+    def feed(self, delta: str) -> str:
+        self.text += delta
+        if self.leaked or _LEAK_TAG.search(self.text):
+            self.leaked = True
+            return ""
+        return self._release(self.text, self._safe_end())
+
+    def finish(self) -> str:
+        """Whatever is still held back, once the response is complete."""
+        text, found = strip_leaked_tool_call(self.text)
+        self.leaked = self.leaked or found
+        return "" if self.leaked else self._release(text, len(text))
+
+    def _release(self, text: str, end: int) -> str:
+        start, self._sent = self._sent, max(self._sent, end)
+        return text[start:self._sent]
+
+
 def messages_to_history(messages: list[Any]) -> list[dict[str, str]]:
     """Map persisted Pydantic AI messages to chat history (``{role, content}``).
 

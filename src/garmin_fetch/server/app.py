@@ -65,10 +65,10 @@ from ..ask import (
     compact,
 )
 from ..chat_format import (
+    AnswerStream,
     extract_charts,
     messages_to_history,
     replace_workout_dumps,
-    strip_leaked_tool_call,
 )
 from ..config import load_config
 from ..db import ensure_schema, open_pg_pool
@@ -919,13 +919,10 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
                     # streams the same text but always runs the graph to
                     # completion, so the real final output is captured.
                     #
-                    # Text emitted in a response that *also* carries a tool call
-                    # is pre-tool narration, not the answer — only the response
-                    # with no tool calls is the final output. Buffer each model
-                    # response's text and forward it only once that response is
-                    # known to be tool-call-free, so the live bubble shows the
-                    # answer (plus the tool ``status`` updates) rather than the
-                    # model's running commentary.
+                    # Text is forwarded as it arrives. Text in a response that
+                    # *also* carries a tool call turns out to be pre-tool
+                    # narration, not the answer: the ``narration`` event takes
+                    # it back out of the bubble and shows it as the status line.
                     from pydantic_ai.messages import (
                         PartDeltaEvent,
                         PartStartEvent,
@@ -934,34 +931,39 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
                         ToolCallPart,
                     )
 
-                    leak_seen = False
+                    leaked = False
                     async with agent.iter(body.question, message_history=history) as agent_run:
                         async for node in agent_run:
                             if not agent.is_model_request_node(node):
                                 continue
-                            buffered: list[str] = []
+                            answer = AnswerStream()
+                            shown = narrating = False
                             async with node.stream(agent_run.ctx) as stream:
                                 async for event in stream:
+                                    if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
+                                        if shown:
+                                            await queue.put(("narration", {"text": answer.text}))
+                                        shown, narrating = False, True
+                                        continue
                                     if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
                                         delta = event.part.content
                                     elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
                                         delta = event.delta.content_delta
                                     else:
                                         continue
-                                    if delta:
-                                        buffered.append(delta)
-                                has_tool_calls = any(
-                                    isinstance(part, ToolCallPart) for part in stream.response.parts
-                                )
-                            if buffered and not has_tool_calls and not leak_seen:
-                                # A tool call the model spelled out as text is
-                                # cut before it reaches the bubble. The agent
-                                # then sends the model back to make the call for
-                                # real; whatever it says after that arrives with
-                                # ``done``, so no further text is streamed.
-                                text, leak_seen = strip_leaked_tool_call("".join(buffered))
-                                if text.strip():
-                                    await queue.put(("delta", {"text": text}))
+                                    if narrating or leaked:
+                                        continue
+                                    if text := answer.feed(delta):
+                                        shown = True
+                                        await queue.put(("delta", {"text": text}))
+                            if narrating or leaked:
+                                continue
+                            if text := answer.finish():
+                                await queue.put(("delta", {"text": text}))
+                            # A tool call the model spelled out as text: the
+                            # agent sends the model back to make it for real, and
+                            # whatever it says after that arrives with ``done``.
+                            leaked = answer.leaked
 
                         if agent_run.result is None:
                             raise RuntimeError("agent run finished without a result")

@@ -1615,10 +1615,14 @@ async function ask() {
   msgEl.appendChild(roleEl);
 
   const bubbleEl = document.createElement("div");
-  bubbleEl.className = "body thinking-bubble";
-  bubbleEl.innerHTML =
-    '<span class="thinking-dots"><span></span><span></span><span></span></span>' +
-    '<span class="status-text">Thinking &amp; analyzing your Garmin data…</span>';
+  const showThinking = (status) => {
+    bubbleEl.className = "body thinking-bubble";
+    bubbleEl.innerHTML =
+      '<span class="thinking-dots"><span></span><span></span><span></span></span>' +
+      '<span class="status-text"></span>';
+    bubbleEl.querySelector(".status-text").textContent = status;
+  };
+  showThinking("Thinking & analyzing your Garmin data…");
   msgEl.appendChild(bubbleEl);
   $("chat").appendChild(msgEl);
   $("chat").scrollTop = $("chat").scrollHeight;
@@ -1697,6 +1701,13 @@ async function ask() {
             }
             accumulatedText += payload.text;
             if (!renderTimer) renderTimer = setTimeout(renderStream, 50);
+          } else if (eventType === "narration") {
+            // What streamed in was a remark before a tool call, not the answer.
+            clearTimeout(renderTimer);
+            renderTimer = null;
+            isStreamingText = false;
+            accumulatedText = "";
+            showThinking(payload.text.replace(/\s+/g, " ").trim().slice(0, 200));
           } else if (eventType === "done") {
             finalData = payload;
           } else if (eventType === "error") {
