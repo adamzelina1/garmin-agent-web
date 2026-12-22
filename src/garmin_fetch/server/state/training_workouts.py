@@ -9,7 +9,9 @@ from ...db import open_pg_pool
 from ...fetcher import conn_utc_offset, user_today
 from ...zone_pace import estimate_run_km, read_zone_paces, steps_minutes
 from .training_rules import _activity_matches, _closest_activity
+from .training_undo import drop_snapshot, lock_season
 from .training_validation import (
+    DONE_STATUSES,
     _build_set,
     _normalize_workout,
     _opt_int,
@@ -152,31 +154,39 @@ class TrainingWorkoutStore:
             (*changed.values(), row["user_id"], row["id"]),
         ).fetchone()
 
-    def _update(
-        self, conn: Any, user_id: int, workout_id: int, data: dict[str, Any],
-    ) -> dict[str, Any] | None:
+    def _update(self, conn: Any, old: Any, data: dict[str, Any]) -> dict[str, Any]:
+        """Patch the stored workout ``old`` with the fields present in ``data``.
+
+        Two things follow from the edit itself: a missed workout moved to today
+        or later is ``planned`` again (even when the edit form sends its old
+        status back), and one that is no longer done loses its link to the
+        activity that completed it.
+        """
         fields = _normalize_workout(data, partial=True)
         if not fields:
-            row = conn.execute(
-                "SELECT * FROM training_workout WHERE user_id = %s AND id = %s",
-                (user_id, workout_id),
-            ).fetchone()
-        else:
-            assigns, params = _build_set(
-                fields, datetime.now(timezone.utc).isoformat()
-            )
-            row = conn.execute(
-                f"UPDATE training_workout SET {assigns} "
-                "WHERE user_id = %s AND id = %s RETURNING *",
-                (*params, user_id, workout_id),
-            ).fetchone()
-            # Checked against the patched row; raising rolls the UPDATE back
-            # with the transaction.
-            if row and ("steps" in fields or "activity_type" in fields):
-                _require_steps(row["activity_type"], row["steps"])
-            if row and _TOTALS_INPUTS & fields.keys():
-                row = self._derive_totals(conn, row)
-        return _workout_row(row) if row else None
+            return _workout_row(old)
+        if (
+            old["status"] == "missed"
+            and fields.get("status", "missed") == "missed"
+            and fields.get("planned_date", old["planned_date"]) != old["planned_date"]
+            and fields["planned_date"] >= user_today(conn_utc_offset(conn)).isoformat()
+        ):
+            fields["status"] = "planned"
+        if fields.get("status", old["status"]) not in DONE_STATUSES:
+            fields["completed_activity_id"] = None
+        assigns, params = _build_set(fields, datetime.now(timezone.utc).isoformat())
+        row = conn.execute(
+            f"UPDATE training_workout SET {assigns} "
+            "WHERE user_id = %s AND id = %s RETURNING *",
+            (*params, old["user_id"], old["id"]),
+        ).fetchone()
+        # Checked against the patched row; raising rolls the UPDATE back
+        # with the transaction.
+        if "steps" in fields or "activity_type" in fields:
+            _require_steps(row["activity_type"], row["steps"])
+        if _TOTALS_INPUTS & fields.keys():
+            row = self._derive_totals(conn, row)
+        return _workout_row(row)
 
     def _delete(self, conn: Any, user_id: int, workout_id: int) -> str | None:
         """Delete one workout; returns its planned date (None if unknown)."""
@@ -234,13 +244,12 @@ class TrainingWorkoutStore:
                 if wid is None:
                     raise ValueError("workout id must be an integer")
                 old = conn.execute(
-                    "SELECT planned_date FROM training_workout "
-                    "WHERE user_id = %s AND id = %s",
+                    "SELECT * FROM training_workout WHERE user_id = %s AND id = %s",
                     (user_id, wid),
                 ).fetchone()
-                row = self._update(conn, user_id, wid, workout)
-                if row is None:
+                if old is None:
                     raise ValueError(f"workout id {wid} not found")
+                row = self._update(conn, old, workout)
                 dates.update((old["planned_date"], row["planned_date"]))
                 updated += 1
                 updated_ids.append(wid)
@@ -311,6 +320,7 @@ class TrainingWorkoutStore:
         now = datetime.now(timezone.utc).isoformat()
         with self._pool.connection() as conn:
             self._set_user(conn, user_id)
+            lock_season(conn, user_id)
             # The user's date, not the UTC server's: west of UTC the server is
             # already on tomorrow in the evening, which would make tomorrow's
             # workout due and let today's run complete it.
@@ -418,6 +428,8 @@ class TrainingWorkoutStore:
                         "updated_at = %s WHERE user_id = %s AND id = %s",
                         missed,
                     )
+            if updates or missed:
+                drop_snapshot(conn, user_id)
         return {"completed": len(updates), "missed": len(missed)}
 
     def close(self) -> None:

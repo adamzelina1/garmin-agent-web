@@ -4104,11 +4104,11 @@ async function saveConfigField(fields, fieldId) {
 }
 
 // City and country are looked up together, and the server stores the place it
-// found, so that is what the fields show afterwards.
+// found, so that is what the fields show afterwards. Emptying the city clears both.
 async function saveHome(fieldId) {
   const state = document.querySelector('[data-saved-for="' + fieldId + '"]');
   const home_city = $("cfg-home-city").value.trim(), home_country = $("cfg-home-country").value.trim();
-  if (!home_city) { flashSaved(state, "enter a city"); return; }
+  if (!home_city && fieldId === "cfg-home-country") { flashSaved(state, "enter a city"); return; }
   try {
     await api("/auth/config", { home_city, home_country }, "PUT");
     const c = await api("/auth/config", undefined, "GET");

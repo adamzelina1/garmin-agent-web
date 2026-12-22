@@ -146,7 +146,7 @@ def training_tools(season: Any) -> tuple[Callable[..., Any], Callable[..., Any]]
         when the week has no target), ``planned`` workouts (each with its
         headline ``target_hr_zone`` and its steps, which carry the
         per-segment HR zones) and ``actual`` synced activities. Empty fields are left out. ``can_undo`` says
-        whether the last destructive edit can be rolled back. Read before
+        whether the last destructive edit can still be rolled back. Read before
         building or reshaping a week, and to answer "how is my week going?".
 
         Args:
@@ -188,7 +188,8 @@ def training_tools(season: Any) -> tuple[Callable[..., Any], Callable[..., Any]]
             workouts: workouts to create (no id) or patch (with id; send only what changes).
             delete_ids: workout ids to delete (undo restores them).
             anchor: the goal and the weekly targets.
-            undo: roll back the last destructive edit instead (alone, nothing else).
+            undo: roll back the last destructive edit instead (alone, nothing
+                else). Refused once the plan has changed since that edit.
         """
         if undo:
             return season.apply({"undo": True})

@@ -620,7 +620,8 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
     def training_undo(
         request: Request, user: dict = Depends(get_user)
     ) -> dict[str, Any]:
-        """Restore the whole season from the last destructive-edit snapshot."""
+        """Restore the whole season from the last destructive-edit snapshot; a
+        400 once the plan has changed since that edit."""
         training: TrainingStore = request.app.state.training
         try:
             restored = training.undo(user["id"])
@@ -1047,6 +1048,13 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         db = _user_readonly(request, user)
         try:
             compacted = compact(_user_agent(request, user, user_cfg, db), messages)
+        except Exception as exc:  # noqa: BLE001 - surface model failures
+            logger.exception("compact failed for user %s", user["id"])
+            raise HTTPException(
+                502,
+                "the AI model could not summarize the conversation. Nothing was "
+                "changed; please try again in a few minutes.",
+            ) from exc
         finally:
             db.close()
         state.set_session_messages(user["id"], compacted)

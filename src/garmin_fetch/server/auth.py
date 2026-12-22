@@ -19,7 +19,7 @@ import logging
 import re
 import secrets
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import bcrypt
@@ -27,6 +27,7 @@ import jwt
 from garminconnect import Garmin, GarminConnectAuthenticationError
 
 from ..db import open_pg_pool
+from ..fetcher import conn_utc_offset, user_today
 from .crypto import Encryptor
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,10 @@ _MFA_TTL_S = 600
 #: bcrypt only hashes the first 72 bytes and (since bcrypt 5) refuses anything
 #: longer rather than truncating silently.
 _MAX_PASSWORD_BYTES = 72
+
+#: The earliest sync start date an account can set. A sync tries every day since
+#: then, so a mistyped ancient year would never finish.
+_MIN_SYNC_START = date(2000, 1, 1)
 
 #: "Leave this column alone" marker for ``UserStore.set_sync_status`` fields
 #: where None means "clear it".
@@ -221,6 +226,33 @@ class UserStore:
             params.append(user_id)
             conn.execute(
                 f"UPDATE users SET {', '.join(sets)} WHERE id = %s", params
+            )
+
+    def user_today(self, user_id: int) -> date:
+        """The user's calendar date. While no synced data shows their UTC
+        offset, the furthest-ahead date on Earth (UTC+14), so nobody's own
+        "today" is taken for the future."""
+        with self._pool.connection() as conn:
+            conn.execute(
+                "SELECT set_config('app.user_id', %s, true)", (str(user_id),)
+            )
+            offset = conn_utc_offset(conn)
+        return user_today(timedelta(hours=14) if offset is None else offset)
+
+    def clear_home(self, user_id: int) -> None:
+        """Remove the home location and the forecast stored for it (syncs only
+        refresh a forecast while there is a home, so it would linger)."""
+        with self._pool.connection() as conn:
+            conn.execute(
+                "SELECT set_config('app.user_id', %s, true)", (str(user_id),)
+            )
+            conn.execute(
+                "UPDATE users SET home_lat = NULL, home_lon = NULL, "
+                "home_city = NULL, home_country = NULL WHERE id = %s",
+                (user_id,),
+            )
+            conn.execute(
+                "DELETE FROM weather_forecast WHERE user_id = %s", (user_id,)
             )
 
     def list_auto_sync(self) -> list[dict[str, Any]]:
@@ -558,44 +590,45 @@ class AuthService:
             effective_effort = cleaned
 
         # An absent start date leaves the stored one untouched; a blank value
-        # clears it; a non-empty value must be a real YYYY-MM-DD date.
+        # clears it; a non-empty value must be a real YYYY-MM-DD date that is not
+        # in the future (the sync deletes the data from before it).
         effective_start: str | None = None
         if sync_start_date is not None:
             cleaned = sync_start_date.strip()
             if cleaned:
-                from datetime import date as _date
-
                 try:
-                    _date.fromisoformat(cleaned)
+                    start = date.fromisoformat(cleaned)
                 except ValueError as exc:
                     raise AuthError(
                         400, "sync start date must be YYYY-MM-DD (or blank)"
                     ) from exc
-                effective_start = cleaned
+                if not _MIN_SYNC_START <= start <= self.store.user_today(user_id):
+                    raise AuthError(
+                        400,
+                        "the sync start date must be between "
+                        f"{_MIN_SYNC_START.isoformat()} and today",
+                    )
+                effective_start = start.isoformat()
             else:
                 effective_start = ""
-        # A home location is a city + country, geocoded to coordinates. A
-        # blank city leaves the stored location unchanged, so a partial save
-        # never wipes it.
-        resolved_lat = resolved_lon = None
-        resolved_city, resolved_country = home_city, home_country
-        if home_city is not None or home_country is not None:
+        # A home location is a city + country, geocoded to coordinates; a blank
+        # city clears all of it.
+        resolved_lat = resolved_lon = resolved_city = resolved_country = None
+        if home_city:
             from .geocode import GeocodeError, geocode
 
-            home_city, home_country = (home_city or "").strip(), (home_country or "").strip()
-            if home_country and not home_city:
-                raise AuthError(400, "city is required to set a home location")
-            if home_city:
-                try:
-                    found = geocode(home_city, home_country)
-                except GeocodeError as exc:
-                    raise AuthError(400, str(exc)) from exc
-                resolved_lat = str(found["lat"])
-                resolved_lon = str(found["lon"])
-                resolved_city = found["city"]
-                resolved_country = found["country"]
-            else:
-                resolved_lat = resolved_lon = resolved_city = resolved_country = None
+            try:
+                found = geocode(home_city, home_country or "")
+            except GeocodeError as exc:
+                raise AuthError(400, str(exc)) from exc
+            resolved_lat = str(found["lat"])
+            resolved_lon = str(found["lon"])
+            resolved_city = found["city"]
+            resolved_country = found["country"]
+        elif home_city is None and home_country is not None:
+            raise AuthError(400, "city is required to set a home location")
+        if home_city == "":
+            self.store.clear_home(user_id)
         self.store.set_config(
             user_id,
             home_lat=resolved_lat,

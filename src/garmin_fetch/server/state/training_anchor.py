@@ -282,7 +282,7 @@ class TrainingAnchorStore:
             w = _normalize_week(week)
             ws = _first_monday(date.fromisoformat(w["week_start"])).isoformat()
             if ws in seen:
-                raise ValueError(f"the week of {ws} is listed twice")
+                raise ValueError(f"The week of {ws} is listed twice")
             seen.add(ws)
             if len(w) == 1 or ("duration_min" in w and w["duration_min"] is None):
                 conn.execute(
@@ -297,7 +297,7 @@ class TrainingAnchorStore:
             ).fetchone() or {"duration_min": None, "is_deload": False}
             duration = w.get("duration_min", stored["duration_min"])
             if duration is None:
-                raise ValueError(f"the week of {ws} needs a duration_min target")
+                raise ValueError(f"The week of {ws} needs a target in minutes")
             conn.execute(
                 "INSERT INTO training_week (user_id, week_start, duration_min, is_deload) "
                 "VALUES (%s, %s, %s, %s) ON CONFLICT (user_id, week_start) DO UPDATE SET "

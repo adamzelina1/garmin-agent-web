@@ -176,22 +176,17 @@ class PgMemory:
         for key, value in values.items():
             key, value = str(key).strip(), str(value).strip()
             if not key or len(key) > _MAX_KEY:
-                raise ValueError(f"key must be 1..{_MAX_KEY} characters")
+                raise ValueError(
+                    f"A fact's name must be 1 to {_MAX_KEY} characters long: {key[:_MAX_KEY]!r}"
+                )
             if not value:
-                raise ValueError(f"value for {key!r} is empty; forget the key instead")
+                raise ValueError(f"{key!r} has no text. Write the fact, or remove it.")
             if len(value) > _MAX_VALUE:
-                raise ValueError(f"value must be at most {_MAX_VALUE} characters")
+                raise ValueError(
+                    f"{key!r} is too long: a fact can have at most {_MAX_VALUE:,} characters"
+                )
             clean[key] = value
         return clean
-
-    @staticmethod
-    def _cap_error(keys: Iterable[str]) -> ValueError:
-        listed = ", ".join(sorted(keys)) or "(none)"
-        return ValueError(
-            f"memory is full ({_MAX_FACTS} facts max); merge overlapping keys "
-            f"(save the merged fact and forget the old keys in the same call) or "
-            f"forget stale ones before adding. Current keys: {listed}"
-        )
 
     def get(self) -> dict[str, MemoryFact]:
         raw = self._state.get(self._user_id, _KEY_MEMORY)
@@ -222,7 +217,13 @@ class PgMemory:
         for key, value in clean.items():
             data[key] = {"value": value, "updated": today}
         if len(data) > _MAX_FACTS:
-            raise self._cap_error(existing)
+            # For the agent, which has to pick the keys to merge or forget.
+            raise ValueError(
+                f"memory is full ({_MAX_FACTS} facts max); merge overlapping keys "
+                "(save the merged fact and forget the old keys in the same call) or "
+                "forget stale ones before adding. Current keys: "
+                + ", ".join(sorted(existing))
+            )
         self._write(data)
         return len(data)
 
@@ -231,7 +232,10 @@ class PgMemory:
         """A whole ``{key: value}`` profile, validated; raises ``ValueError``."""
         clean = cls._clean_values(values)
         if len(clean) > _MAX_FACTS:
-            raise cls._cap_error(clean)
+            raise ValueError(
+                f"Memory can hold at most {_MAX_FACTS} facts, and this has "
+                f"{len(clean)}. Merge or remove some, then save again."
+            )
         return clean
 
     def replace(self, values: dict[str, Any]) -> int:
@@ -274,7 +278,7 @@ class PgPrinciples:
         text = text.strip()
         if len(text) > _MAX_PRINCIPLES:
             raise ValueError(
-                f"training principles must be at most {_MAX_PRINCIPLES} characters"
+                f"Training principles can have at most {_MAX_PRINCIPLES:,} characters"
             )
         return text
 

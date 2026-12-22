@@ -8,6 +8,7 @@ database access happens here.
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import date
 from typing import Any
@@ -31,6 +32,9 @@ ACTIVITY_TYPES = ("run", "cycle", "swim", "strength", "other")
 #: matching activity, and still turns ``completed`` if one syncs later.
 PLAN_STATUSES = ("planned", "completed", "partial", "skipped", "missed")
 
+#: The statuses of a workout that was done, so may link to its activity.
+DONE_STATUSES = frozenset({"completed", "partial"})
+
 #: Structured-workout step roles. A workout's ``steps`` is an ordered JSON list
 #: of ``{kind, duration_sec, ...}`` intervals (e.g. warm-up, threshold,
 #: recovery); each step's intensity target is its HR zone, and the workout's
@@ -41,45 +45,48 @@ STEP_KINDS = ("warmup", "steady", "work", "recovery", "cooldown", "rest")
 _MAX_STEPS = 50
 _MAX_STEP_TEXT = 80
 
+#: Upper limits on typed volume (the plan tab's editors check the same ones).
+_MAX_STEP_SEC = 24 * 3600
+_MAX_WEEK_MIN = 10_000
 
-def _parse_duration(value: Any, label: str) -> int:
-    """Parse a workout-step duration into whole seconds.
+
+def _parse_duration(value: Any, label: str) -> float:
+    """Parse a workout-step duration into seconds.
 
     A plain number is read as minutes (the ``duration_min`` convention); strings
     use friendly units: ``"90s"``, ``"15m"``, ``"1h"``, ``"1h30m"`` or clock form
     ``"1:30"`` (mm:ss) / ``"1:02:30"`` (hh:mm:ss). The API/agent speak this
     instead of pre-computing seconds. Raises ``ValueError`` on anything else.
     """
+    bad = ValueError(f"{label} must look like '15m', '90s', '1:30' or '1h30m'")
     if isinstance(value, bool):
-        raise ValueError(f"{label} must be a duration like '15m' or '90s'")
+        raise bad
     if isinstance(value, (int, float)):
-        return int(round(float(value) * 60))
+        return float(value) * 60
     text = str(value).strip().lower().replace(" ", "")
     if not text:
-        raise ValueError(f"{label} must be a duration like '15m' or '90s'")
+        raise bad
     if ":" in text:
         parts = text.split(":")
         if len(parts) not in (2, 3):
-            raise ValueError(f"{label} must be 'mm:ss' or 'hh:mm:ss'")
+            raise bad
         try:
             nums = [float(p) for p in parts]
         except ValueError as exc:
-            raise ValueError(f"{label} must be 'mm:ss' or 'hh:mm:ss'") from exc
+            raise bad from exc
         seconds = nums[-1] + nums[-2] * 60 + (nums[0] * 3600 if len(nums) == 3 else 0)
-        return int(round(seconds))
+        return seconds
     total = 0.0
     matched = False
     for num, unit in re.findall(r"(\d+(?:\.\d+)?)([hms])", text):
         matched = True
         total += float(num) * {"h": 3600, "m": 60, "s": 1}[unit]
     if matched and re.fullmatch(r"(?:\d+(?:\.\d+)?[hms])+", text):
-        return int(round(total))
+        return total
     try:
-        return int(round(float(text) * 60))
+        return float(text) * 60
     except ValueError as exc:
-        raise ValueError(
-            f"{label} must be a duration like '15m', '90s' or '1:30'"
-        ) from exc
+        raise bad from exc
 
 
 def _normalize_steps(value: Any) -> str | None:
@@ -101,7 +108,7 @@ def _normalize_steps(value: Any) -> str | None:
     if not isinstance(value, list):
         raise ValueError("steps must be a list of step objects")
     if len(value) > _MAX_STEPS:
-        raise ValueError(f"steps may contain at most {_MAX_STEPS} entries")
+        raise ValueError(f"A workout can have at most {_MAX_STEPS} steps")
     steps: list[dict[str, Any]] = []
     for i, raw in enumerate(value, start=1):
         if not isinstance(raw, dict):
@@ -109,25 +116,23 @@ def _normalize_steps(value: Any) -> str | None:
         kind = str(raw.get("kind") or "steady").strip().lower()
         if kind not in STEP_KINDS:
             raise ValueError(
-                f"step {i} kind must be one of: {', '.join(STEP_KINDS)}"
+                f"Step {i}'s kind must be one of: {', '.join(STEP_KINDS)}"
             )
         duration = None
         if raw.get("duration") not in (None, ""):
-            duration = _parse_duration(raw["duration"], f"step {i} duration")
+            duration = _parse_duration(raw["duration"], f"Step {i}'s duration")
         elif raw.get("duration_sec") not in (None, ""):
             # The stored/read-back form (whole seconds), so a step round-trips
             # through the API unchanged.
             try:
-                duration = int(round(float(raw["duration_sec"])))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"step {i} duration_sec must be a number") from exc
+                duration = float(raw["duration_sec"])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Step {i}'s duration must be a number of seconds") from exc
         if duration is None:
-            raise ValueError(
-                f"step {i} needs a duration (e.g. '15m' or '90s')"
-            )
-        if duration <= 0:
-            raise ValueError(f"step {i} duration must be > 0")
-        step: dict[str, Any] = {"kind": kind, "duration_sec": duration}
+            raise ValueError(f"Step {i} needs a duration, such as '15m' or '90s'")
+        if not 1 <= duration <= _MAX_STEP_SEC:
+            raise ValueError(f"Step {i}'s duration must be from 1 second to 24 hours")
+        step: dict[str, Any] = {"kind": kind, "duration_sec": round(duration)}
         label = _text(raw.get("label"))
         if label:
             step["label"] = label[:_MAX_STEP_TEXT]
@@ -144,7 +149,7 @@ def _require_steps(activity_type: Any, steps: Any) -> None:
     can be estimated from its steps at the learned zone paces)."""
     parsed = _parse_steps(steps)
     if not parsed:
-        raise ValueError(f"a {activity_type} workout needs at least one step")
+        raise ValueError("The workout needs at least one step")
     if activity_type != "run":
         return
     missing = [
@@ -153,9 +158,13 @@ def _require_steps(activity_type: Any, steps: Any) -> None:
         and not is_hr_target(step.get("target_hr_zone"))
     ]
     if missing:
+        which = (
+            f"Step {missing[0]} needs" if len(missing) == 1
+            else f"Steps {', '.join(map(str, missing))} need"
+        )
         raise ValueError(
-            f"run step(s) {missing} need a target_hr_zone (e.g. 'Z2'); "
-            "only 'rest' steps may have none"
+            f"{which} a target heart-rate zone, such as Z2 or 140-150. In a run, "
+            "only rest steps can go without one."
         )
 
 
@@ -185,19 +194,19 @@ def _normalize_workout(
             continue
         value = data[key]
         if key == "planned_date":
-            fields[key] = _parse_required_date(value, "planned_date")
+            fields[key] = _parse_required_date(value, "The workout's date")
         elif key == "activity_type":
             atype = (str(value) if value is not None else "").strip().lower()
             if atype not in ACTIVITY_TYPES:
                 raise ValueError(
-                    f"activity_type must be one of: {', '.join(ACTIVITY_TYPES)}"
+                    f"The activity type must be one of: {', '.join(ACTIVITY_TYPES)}"
                 )
             fields[key] = atype
         elif key in ("title", "description", "target_hr_zone"):
             text = _text(value)
             fields[key] = _cap_description(text) if key == "description" else text
         elif key == "distance_km":
-            fields[key] = _parse_opt_float(value, "distance_km")
+            fields[key] = _parse_opt_float(value, "The distance in km")
         elif key == "steps":
             fields[key] = _normalize_steps(value)
         elif key == "status":
@@ -214,7 +223,7 @@ def _normalize_status(value: Any) -> str:
     """Validate a workout status against :data:`PLAN_STATUSES`."""
     status = str(value).strip().lower()
     if status not in PLAN_STATUSES:
-        raise ValueError(f"status must be one of: {', '.join(PLAN_STATUSES)}")
+        raise ValueError(f"The status must be one of: {', '.join(PLAN_STATUSES)}")
     return status
 
 
@@ -247,26 +256,11 @@ def _workout_row(row: Any) -> dict[str, Any]:
 def _parse_required_date(value: Any, label: str) -> str:
     """Parse a required YYYY-MM-DD -> normalised str; raises ``ValueError``."""
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label} is required (YYYY-MM-DD)")
+        raise ValueError(f"{label} is missing (YYYY-MM-DD)")
     try:
-        date.fromisoformat(value.strip())
+        return date.fromisoformat(value.strip()).isoformat()
     except ValueError as exc:
         raise ValueError(f"{label} must be YYYY-MM-DD, got {value!r}") from exc
-    return value.strip()
-
-
-def _parse_opt_nonneg_int(value: Any, label: str) -> int | None:
-    """Parse an optional non-negative integer -> int | None."""
-    if value in (None, ""):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label} must be an integer") from exc
-    if number < 0:
-        raise ValueError(f"{label} must be >= 0")
-    return number
-
 
 
 def _parse_opt_date(value: Any, label: str) -> str | None:
@@ -276,10 +270,9 @@ def _parse_opt_date(value: Any, label: str) -> str | None:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be YYYY-MM-DD")
     try:
-        date.fromisoformat(value.strip())
+        return date.fromisoformat(value.strip()).isoformat()
     except ValueError as exc:
         raise ValueError(f"{label} must be YYYY-MM-DD, got {value!r}") from exc
-    return value.strip()
 
 
 def _parse_opt_float(value: Any, label: str) -> float | None:
@@ -290,8 +283,8 @@ def _parse_opt_float(value: Any, label: str) -> float | None:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} must be a number") from exc
-    if number < 0:
-        raise ValueError(f"{label} must be >= 0")
+    if number < 0 or not math.isfinite(number):
+        raise ValueError(f"{label} must be 0 or more")
     return number
 
 
@@ -322,7 +315,7 @@ def _opt_int(value: Any, label: str) -> int | None:
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label} must be an integer") from exc
+        raise ValueError(f"{label} must be a whole number") from exc
 
 
 #: Goal columns with a plain text normalizer (strip; '' -> NULL).
@@ -356,19 +349,20 @@ def _normalize_goal(
                 sport = str(value).strip().lower()
                 if sport not in ACTIVITY_TYPES:
                     raise ValueError(
-                        f"sport must be one of: {', '.join(ACTIVITY_TYPES)}"
+                        f"The goal's sport must be one of: {', '.join(ACTIVITY_TYPES)}"
                     )
                 fields[key] = sport
         elif key in _GOAL_TEXT_FIELDS:
             fields[key] = _text(value)
         elif key in ("start_date", "target_date"):
-            fields[key] = _parse_opt_date(value, key)
+            fields[key] = _parse_opt_date(value, f"The goal's {key.replace('_', ' ')}")
         elif key == "target_distance_km":
-            fields[key] = _parse_opt_float(value, "target_distance_km")
+            fields[key] = _parse_opt_float(value, "The goal's distance in km")
     if fields.get("start_date") and fields.get("target_date"):
         if str(fields["target_date"]) < str(fields["start_date"]):
             raise ValueError(
-                f"goal target_date ({fields['target_date']}) must be on/after start_date ({fields['start_date']})"
+                f"The goal's target date ({fields['target_date']}) is before its "
+                f"start date ({fields['start_date']})"
             )
     return fields
 
@@ -383,10 +377,14 @@ def _normalize_week(data: dict[str, Any]) -> dict[str, Any]:
     can be patched.
     """
     fields: dict[str, Any] = {
-        "week_start": _parse_required_date(data.get("week_start"), "week_start"),
+        "week_start": _parse_required_date(data.get("week_start"), "The week's start date"),
     }
     if "duration_min" in data:
-        fields["duration_min"] = _parse_opt_nonneg_int(data["duration_min"], "duration_min")
+        label = f"The target for the week of {fields['week_start']}"
+        minutes = _opt_int(data["duration_min"], f"{label} (minutes)")
+        if minutes is not None and not 0 <= minutes <= _MAX_WEEK_MIN:
+            raise ValueError(f"{label} must be from 0 to {_MAX_WEEK_MIN:,} minutes")
+        fields["duration_min"] = minutes
     if "is_deload" in data:
         value = data["is_deload"]
         if isinstance(value, str):

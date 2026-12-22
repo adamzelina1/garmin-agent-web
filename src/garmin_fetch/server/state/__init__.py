@@ -6,6 +6,7 @@
 * :mod:`.training_workouts` — planned workouts store (+ autocomplete).
 * :mod:`.training_anchor` — the goal and week targets store.
 * :mod:`.training_agenda` — the agent's windowed season agenda (read-only).
+* :mod:`.training_undo` — the one season-wide undo snapshot.
 * :mod:`.training_store` — the transactional season writer, undo, agent facade.
 
 Everything the rest of the app imports is re-exported here, so callers keep

@@ -4,46 +4,15 @@ facade."""
 
 from __future__ import annotations
 
-import json
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from typing import Any, Callable
 
 from ...db import open_pg_pool
 from .training_workouts import TrainingWorkoutStore
-from .training_anchor import TrainingAnchorStore
+from .training_anchor import _GOAL_KEYS, TrainingAnchorStore
 from .training_agenda import build_agenda
 from .training_rules import _first_monday
-
-
-#: ``user_state`` key holding the one season undo snapshot. Reusing the existing
-#: per-user key/value table keeps the snapshot in the same RLS scope and inside
-#: the editing transaction, with no extra table.
-_SNAPSHOT_KEY = "season_undo"
-
-
-def _write_snapshot(conn: Any, user_id: int, payload: Any) -> None:
-    """Store (replace) the season undo snapshot."""
-    conn.execute(
-        "INSERT INTO user_state (user_id, key, value, updated_at) "
-        "VALUES (%s, %s, %s, %s) "
-        "ON CONFLICT (user_id, key) DO UPDATE SET "
-        "value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
-        (
-            user_id, _SNAPSHOT_KEY, json.dumps(payload, default=str),
-            datetime.now(timezone.utc).isoformat(),
-        ),
-    )
-
-
-def _read_snapshot(conn: Any, user_id: int) -> Any | None:
-    """Load the stored season undo snapshot (None when absent)."""
-    row = conn.execute(
-        "SELECT value FROM user_state WHERE user_id = %s AND key = %s",
-        (user_id, _SNAPSHOT_KEY),
-    ).fetchone()
-    if row is None or not row["value"]:
-        return None
-    return json.loads(row["value"])
+from .training_undo import drop_snapshot, lock_season, read_snapshot, write_snapshot
 
 
 class TrainingStore:
@@ -80,14 +49,13 @@ class TrainingStore:
         connection/transaction, so a failure in either rolls the whole edit back —
         the season is never left half-reshaped. A destructive section snapshots
         the whole season once, before either section runs, so a single ``undo``
-        rolls the entire edit back. ``{"undo": true}`` restores it.
+        rolls the entire edit back. ``{"undo": true}`` restores it, until the
+        next change to the plan (see :mod:`.training_undo`).
         """
         if not isinstance(spec, dict):
             raise ValueError("spec must be a JSON object")
         if spec.get("undo"):
-            with self._pool.connection() as conn:
-                self._set_user(conn, user_id)
-                return {"restored": self._undo(conn, user_id)}
+            return {"restored": self.undo(user_id)}
         anchor_spec = spec.get("anchor")
         workouts = spec.get("workouts") or []
         delete_ids = spec.get("delete_ids") or []
@@ -107,6 +75,7 @@ class TrainingStore:
         )
         with self._pool.connection() as conn:
             self._set_user(conn, user_id)
+            lock_season(conn, user_id)
             before = self._capture(conn, user_id) if destructive else None
             result: dict[str, Any] = {}
             if anchor_spec is not None:
@@ -117,13 +86,20 @@ class TrainingStore:
                 )
             # Same transaction as the edit, and only when it really removed
             # or rewrote something — deleting an unknown id must not clobber
-            # the last good snapshot with a no-op one.
+            # the last good snapshot with a no-op one. Any other change makes
+            # the stored snapshot stale.
+            edits = result.get("workouts", {})
             if before is not None and (
                 goal_weeks
                 or result.get("anchor", {}).get("deleted_goal")
-                or result.get("workouts", {}).get("deleted")
+                or edits.get("deleted")
             ):
-                _write_snapshot(conn, user_id, before)
+                write_snapshot(conn, user_id, before)
+            elif (
+                edits.get("added") or edits.get("updated")
+                or any(key in (anchor_spec or {}) for key in _GOAL_KEYS)
+            ):
+                drop_snapshot(conn, user_id)
         # Read after commit: every week the edit touched, with its target vs
         # the now-scheduled volume, so the caller sees a missed weekly target
         # immediately instead of summing workouts itself.
@@ -182,22 +158,27 @@ class TrainingStore:
         """True when a season snapshot exists (so ``undo`` would do something)."""
         with self._pool.connection() as conn:
             self._set_user(conn, user_id)
-            return _read_snapshot(conn, user_id) is not None
+            return read_snapshot(conn, user_id) is not None
 
     def undo(self, user_id: int) -> dict[str, int]:
         """Restore the whole season from the last snapshot (original ids kept).
 
         The goal, week targets and workouts only line up by date, so they
-        restore independently.
+        restore independently. Raises ``ValueError`` when the plan has changed
+        since the last destructive edit.
         """
         with self._pool.connection() as conn:
             self._set_user(conn, user_id)
+            lock_season(conn, user_id)
             return self._undo(conn, user_id)
 
     def _undo(self, conn: Any, user_id: int) -> dict[str, int]:
-        payload = _read_snapshot(conn, user_id)
+        payload = read_snapshot(conn, user_id)
         if payload is None:
-            raise ValueError("nothing to undo: no season snapshot stored")
+            raise ValueError(
+                "There is nothing to undo. A change can only be undone until "
+                "the plan changes again."
+            )
         for table in ("training_workout", "training_week", "training_goal"):
             conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
         if (g := payload["goal"]) is not None:
@@ -232,6 +213,7 @@ class TrainingStore:
                     w.get("created_at"), w.get("updated_at"),
                 ),
             )
+        drop_snapshot(conn, user_id)
         return {
             "workouts": len(payload["workouts"]),
             "weeks": len(payload["weeks"]),

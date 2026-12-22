@@ -31,7 +31,7 @@ agree.
   each week of its season, and dated workouts built from structured steps.
   You can drag workouts between days, see the forecast on the calendar, compare
   planned with actual, or ask the agent to reshape the week. One undo reverts
-  the last destructive edit.
+  the last destructive edit, until the plan changes again.
 - **Multi-user and isolated by design.** Every row carries a `user_id` and is
   protected by Postgres Row-Level Security. Garmin credentials are AES-GCM
   encrypted, and the agent connects through a SELECT-only role.
