@@ -1005,9 +1005,11 @@ function showAuth() {
   $("who").textContent = "";
   $("logout").classList.add("hidden");
   clearTimeout(statusTimer);
+  seenSyncAt = null; tabStale = false;
   planLoadSeq++;   // drop any plan load still in flight for the old user
   $("chat").innerHTML = "";
   $("plan-week").innerHTML = "";
+  $("plan-list").innerHTML = "";
   $("plan-compare-grid").innerHTML = "";
   $("plan-compare").classList.add("hidden");
   for (const k of Object.keys(TODAY_CARDS)) delete TODAY_CARDS[k];
@@ -1050,6 +1052,7 @@ async function switchAppTab(which) {
   $("tab-today").classList.toggle("hidden", which !== "today");
   $("tab-plan").classList.toggle("hidden", which !== "plan");
   $("tab-settings").classList.toggle("hidden", which !== "settings");
+  tabStale = false;   // opening a tab loads it fresh
   if (which === "today") loadToday();
   if (which === "plan") await loadPlan();
   if (which === "settings") loadSettingsSubTab();
@@ -1775,9 +1778,41 @@ function fmtTime(iso) {
   return mon + " " + d.getDate() + ", " + hh + ":" + mm;
 }
 
+// Scheduled syncs run without this page asking for them, so it checks for one
+// every minute while visible, and when the user comes back to it.
+const SYNC_WATCH_MS = 60000;
+let seenSyncAt = null;   // finish time of the last sync on screen; null = not checked yet
+let tabStale = false;    // a sync finished since the open tab was loaded
+
+function noteSync(s) {
+  const at = s.last_sync_at || "";
+  if (seenSyncAt === null) { seenSyncAt = s.running ? "" : at; return; }
+  // last_sync_at is written a moment before the sync ends (planned workouts are
+  // matched to activities after it), so only a finished sync counts.
+  if (!s.running && at !== seenSyncAt) { seenSyncAt = at; tabStale = true; }
+  reloadStaleTab();
+}
+
+// Reload the open tab after a sync, but never under a drag or an open editor:
+// it stays stale and the next check tries again.
+function reloadStaleTab() {
+  if (!tabStale || dragWorkout || document.querySelector(".modal-bg:not(.hidden)")) return;
+  tabStale = false;
+  hideCardTip(true);
+  const tab = tabFromHash();
+  if (tab === "today") loadToday();
+  else if (tab === "plan") loadPlan();
+}
+
+async function watchSync() {
+  if (!token || document.hidden) return;
+  if (await refreshStatus()) pollStatus();
+}
+
 async function refreshStatus() {
   try {
     const s = await api("/sync/status", undefined, "GET");
+    noteSync(s);
     $("sync-running").classList.toggle("hidden", !s.running);
     if (s.last_sync_at) $("sync-status").textContent = "last sync: " + fmtTime(s.last_sync_at);
     if (s.sync_error) { setErr($("sync-error"), "last sync error: " + s.sync_error); }
@@ -1947,7 +1982,9 @@ async function loadPlanList(seq) {
   const start = new Date(planWeekStart);
   const end = new Date(planWeekStart);
   end.setDate(end.getDate() + 55);
-  box.innerHTML = '<div class="muted" style="padding:8px 2px">Loading…</div>';
+  if (!box.childElementCount) {
+    box.innerHTML = '<div class="muted" style="padding:8px 2px">Loading…</div>';
+  }
   let workouts = [];
   try {
     const data = await api(
@@ -4108,6 +4145,8 @@ for (const b of document.querySelectorAll("#app-tabs button")) {
     else location.hash = b.dataset.tab;
   });
 }
+setInterval(watchSync, SYNC_WATCH_MS);
+document.addEventListener("visibilitychange", watchSync);
 window.addEventListener("hashchange", () => {
   if ($("app").style.display !== "none") switchAppTab(tabFromHash());
 });
