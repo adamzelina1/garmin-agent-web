@@ -832,11 +832,15 @@
 
         <section class="set-sec">
           <div><h3>Coach</h3>
-            <p>Principles are instructions the agent must follow.</p></div>
+            <p>The profile is background about you. Principles are instructions the agent must follow. Only you can change them.</p></div>
           <div>
+            <button type="button" class="setting-row" id="open-profile">
+              <span>Athlete profile<span class="muted" id="profile-summary">Not set</span></span><span>Edit</span>
+            </button>
             <button type="button" class="setting-row" id="open-principles">
               <span>Training principles<span class="muted" id="principles-summary">Not set</span></span><span>Edit</span>
             </button>
+            <textarea id="cfg-profile" class="hidden"></textarea>
             <textarea id="cfg-principles" class="hidden"></textarea>
             <label for="cfg-reasoning">Reasoning effort<span class="save-state" data-saved-for="cfg-reasoning"></span></label>
             <select id="cfg-reasoning">
@@ -955,19 +959,19 @@
   </div>
 </div>
 
-<!-- Training principles editor -->
-<div id="principles-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="principles-modal-title">
+<!-- Text editor (athlete profile / training principles) -->
+<div id="text-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="text-modal-title">
   <div class="modal text-modal">
-    <h3 id="principles-modal-title" tabindex="-1">Training principles</h3>
+    <h3 id="text-modal-title" tabindex="-1">Edit</h3>
     <div class="modal-body">
-      <textarea id="prm-text" aria-labelledby="principles-modal-title" placeholder="e.g. Never schedule two hard days back to back. Long runs on Sunday."></textarea>
-      <div class="muted">Authoritative coaching instructions. The agent follows these when planning, adjusting and evaluating training.</div>
+      <textarea id="tm-text" aria-labelledby="text-modal-title"></textarea>
+      <div class="muted" id="tm-help"></div>
     </div>
-    <div class="banner err hidden modal-err" id="prm-error" role="alert"></div>
+    <div class="banner err hidden modal-err" id="tm-error" role="alert"></div>
     <div class="modal-actions">
       <span class="spacer"></span>
-      <button id="prm-cancel" class="secondary">Cancel</button>
-      <button id="prm-save">Save</button>
+      <button id="tm-cancel" class="secondary">Cancel</button>
+      <button id="tm-save">Save</button>
     </div>
   </div>
 </div>
@@ -3805,7 +3809,7 @@ async function loadZonePaceCard() {
   }
 }
 
-// Saving the principles replaces the stored text, so nothing can be
+// Saving the profile or principles replaces the stored text, so nothing can be
 // edited before the stored values are on screen.
 function setConfigReady(on) {
   for (const f of document.querySelectorAll('#tab-settings [id^="cfg-"], #btn-detect-start, .setting-row')) f.disabled = !on;
@@ -3827,7 +3831,8 @@ async function loadSettings() {
     $("cfg-home-country").value = c.home_country || "";
     $("cfg-reasoning").value = c.reasoning_effort || "";
     $("cfg-principles").value = c.training_principles || "";
-    renderPrinciplesSummary();
+    $("cfg-profile").value = c.athlete_profile || "";
+    renderTextSummaries();
     const excluded = new Set(c.excluded_data_types || []);
     const box = $("cfg-excluded");
     box.innerHTML = "";
@@ -3864,35 +3869,60 @@ async function loadSettings() {
   }
 }
 
-// Principles are edited in a pop-up to keep the settings card uncluttered. The
-// hidden textarea holds the loaded value; the modal saves it on its own.
-function openPrinciplesModal() {
-  $("prm-text").value = $("cfg-principles").value;
-  setErr($("prm-error"), "");
-  openDialog($("principles-modal"), $("prm-text"));
+// The profile and principles are edited in one shared pop-up to keep the settings
+// card uncluttered. The hidden #cfg-<name> textareas hold the loaded values; the
+// pop-up edits one of them and saves it on its own.
+const TEXT_SETTINGS = {
+  profile: {
+    title: "Athlete profile",
+    field: "athlete_profile",
+    help: "Anything about you the agent should know. It reads this with every question and takes it into account where it matters.",
+    placeholder: "e.g. I am vegan. Born 1994. I train before work and have a treadmill at home.",
+  },
+  principles: {
+    title: "Training principles",
+    field: "training_principles",
+    help: "Authoritative coaching instructions. The agent follows these when planning, adjusting and evaluating training.",
+    placeholder: "e.g. Never schedule two hard days back to back. Long runs on Sunday.",
+  },
+};
+
+let textModalSetting = null;
+
+function openTextModal(which) {
+  const cfg = TEXT_SETTINGS[which];
+  textModalSetting = which;
+  $("text-modal-title").textContent = cfg.title;
+  $("tm-help").textContent = cfg.help;
+  $("tm-text").placeholder = cfg.placeholder;
+  $("tm-text").value = $("cfg-" + which).value;
+  setErr($("tm-error"), "");
+  openDialog($("text-modal"), $("tm-text"));
 }
 
-function closePrinciplesModal() { closeDialog($("principles-modal")); }
+function closeTextModal() { closeDialog($("text-modal")); }
 
-async function savePrinciples() {
-  const value = $("prm-text").value;
-  setErr($("prm-error"), "");
-  const btn = $("prm-save");
+async function saveTextModal() {
+  const which = textModalSetting;
+  const cfg = TEXT_SETTINGS[which];
+  const value = $("tm-text").value;
+  setErr($("tm-error"), "");
+  const btn = $("tm-save");
   setBusy(btn, "Saving…");
   try {
-    await api("/auth/config", { training_principles: value }, "PUT");
-  } catch (e) { setErr($("prm-error"), e.message); return; } finally { clearBusy(btn); }
-  $("cfg-principles").value = value;
-  renderPrinciplesSummary();
-  closePrinciplesModal();
-  toast("Training principles saved", { type: "ok" });
+    await api("/auth/config", { [cfg.field]: value }, "PUT");
+  } catch (e) { setErr($("tm-error"), e.message); return; } finally { clearBusy(btn); }
+  $("cfg-" + which).value = value;
+  renderTextSummaries();
+  closeTextModal();
+  toast(cfg.title + " saved", { type: "ok" });
 }
 
-function renderPrinciplesSummary() {
-  const principles = $("cfg-principles").value.trim();
-  $("principles-summary").textContent = principles
-    ? principles.split("\n")[0].slice(0, 60)
-    : "Not set";
+function renderTextSummaries() {
+  for (const which of Object.keys(TEXT_SETTINGS)) {
+    const text = $("cfg-" + which).value.trim();
+    $(which + "-summary").textContent = text ? text.split("\n")[0].slice(0, 60) : "Not set";
+  }
 }
 
 async function loadHistory() {
@@ -4167,9 +4197,9 @@ $("cfg-sync-start").addEventListener("change", () => {
 $("btn-detect-start").addEventListener("click", detectStartDate);
 $("btn-relink").addEventListener("click", relinkGarmin);
 wireConfigAutosave();
-$("open-principles").addEventListener("click", openPrinciplesModal);
-$("prm-save").addEventListener("click", savePrinciples);
-$("prm-cancel").addEventListener("click", closePrinciplesModal);
+for (const which of Object.keys(TEXT_SETTINGS)) $("open-" + which).addEventListener("click", () => openTextModal(which));
+$("tm-save").addEventListener("click", saveTextModal);
+$("tm-cancel").addEventListener("click", closeTextModal);
 $("plan-prev").addEventListener("click", () => { planWeekStart.setDate(planWeekStart.getDate() - 7); loadPlan(); });
 $("plan-next").addEventListener("click", () => { planWeekStart.setDate(planWeekStart.getDate() + 7); loadPlan(); });
 $("btn-plan-today").addEventListener("click", () => { planWeekStart = mondayOf(new Date()); loadPlan(); });
@@ -4190,7 +4220,7 @@ $("pm-cancel").addEventListener("click", closePlanModal);
 $("pm-delete").addEventListener("click", deletePlan);
 $("goal-save").addEventListener("click", saveGoal);
 $("goal-cancel").addEventListener("click", closeGoalModal);
-for (const id of ["plan-modal", "goal-modal", "principles-modal"]) wireDialog($(id));
+for (const id of ["plan-modal", "goal-modal", "text-modal"]) wireDialog($(id));
 $("goal-delete").addEventListener("click", deleteGoal);
 $("goal-drawer-close").addEventListener("click", closeGoalDrawer);
 $("goal-drawer").addEventListener("click", (e) => { if (e.target.closest("[data-gd-close]")) closeGoalDrawer(); });

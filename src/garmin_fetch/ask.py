@@ -10,8 +10,8 @@ read another account's rows.
 
 Prompting uses Pydantic AI *instructions*, not system prompts: instructions are
 re-sent on every run and never stored in the message history, so a resumed or
-compacted session always gets the current role, date and principles
-with no re-stamping of persisted history.
+compacted session always gets the current role, date, profile and
+principles with no re-stamping of persisted history.
 
 The model/provider is swappable: point ``LLM_BASE_URL`` at Ollama (local,
 data stays on-machine) or leave it unset to use the OpenAI API
@@ -52,10 +52,9 @@ from .parser import TYPE_COLUMNS
 from .tool_args import AsList, Loose, compact_schema
 
 
-class _Principles(Protocol):
-    """The athlete-authored training principles (implemented by
-    ``server.state.PgPrinciples``): directives the athlete controls from
-    Settings."""
+class _AthleteText(Protocol):
+    """A text the athlete writes in Settings and the agent only reads
+    (implemented by ``server.state.PgPrinciples`` and ``PgProfile``)."""
 
     def get(self) -> str: ...
 
@@ -448,11 +447,27 @@ present a value from {data_until} or earlier as today's: say the data is only
 up to {data_until} and reason about the trend instead of inventing values."""
 
 
-def _principles_prompt(principles: _Principles) -> str | None:
+def _profile_prompt(profile: _AthleteText) -> str | None:
+    """The athlete's profile as an instruction section (None when empty)."""
+    text = profile.get()
+    if not text:
+        return None
+    return (
+        "## Athlete profile (written by the athlete)\n\n"
+        "Background facts about the athlete. Respect them wherever they affect "
+        "the answer (e.g. diet in fuelling advice, an injury in planning) and "
+        "don't bring them up where they don't. For anything the database "
+        "measures, the database is current. Only the athlete can edit this, in "
+        "Settings.\n\n"
+        + text
+    )
+
+
+def _principles_prompt(principles: _AthleteText) -> str | None:
     """The athlete's training principles as an instruction section (None when
     empty). They are directives the athlete edits in Settings, so they are
     framed as authoritative rather than as facts."""
-    text = principles.get().strip()
+    text = principles.get()
     if not text:
         return None
     return (
@@ -2158,7 +2173,8 @@ def build_agent(
     reasoning_effort: str | None = None,
     provider: str | None = None,
     model: Any = None,
-    principles: _Principles | None = None,
+    principles: _AthleteText | None = None,
+    profile: _AthleteText | None = None,
     weather: Weather | None = None,
     training: _Training | None = None,
     charts: dict[str, Any] | None = None,
@@ -2168,7 +2184,7 @@ def build_agent(
 
     Pass ``model`` (e.g. ``TestModel``) to override the transport. ``provider``
     selects ``openai`` (default, any OpenAI-compatible ``base_url``) or
-    ``gemini``. ``principles`` injects the athlete's training principles (read-only);
+    ``gemini``. ``principles`` and ``profile`` inject the athlete's own texts (read-only);
     ``training`` adds the ``training`` / ``training_apply`` tools. ``charts`` is a per-request dict
     the ``chart`` tool fills with ``{sql: plotly figure dict}`` so the caller
     can ship each validated figure with the answer.
@@ -2184,7 +2200,7 @@ def build_agent(
             reasoning_effort=reasoning_effort,
         )
     # Instructions (not system prompts): re-evaluated on every run and never
-    # stored in the history, so date/zone paces/principles are always
+    # stored in the history, so date/zone paces/profile/principles are always
     # current.
     agent = Agent(
         model,
@@ -2196,6 +2212,8 @@ def build_agent(
     )
     agent.instructions(lambda: _date_prompt(db))
     agent.instructions(lambda: _zone_pace_prompt(db))
+    if profile is not None:
+        agent.instructions(lambda: _profile_prompt(profile))
     if principles is not None:
         agent.instructions(lambda: _principles_prompt(principles))
 
@@ -2242,6 +2260,7 @@ def _build_agent(
     db: ReadOnlyDB,
     *,
     principles: Any | None = None,
+    profile: Any | None = None,
     training: Any | None = None,
     charts: dict[str, Any] | None = None,
     on_status: Callable[[str], None] | None = None,
@@ -2261,6 +2280,7 @@ def _build_agent(
         reasoning_effort=cfg.get("llm_reasoning_effort") or None,
         provider=cfg.get("llm_provider") or None,
         principles=principles,
+        profile=profile,
         weather=Weather.from_config(cfg),
         training=training,
         charts=charts,
@@ -2586,12 +2606,13 @@ def _open_state(cfg: dict[str, Any]) -> tuple[ReadOnlyDB, Any, Any, int, dict[st
 
 
 def _cli_agent(agent_cfg: dict[str, Any], db: ReadOnlyDB, state: Any, training: Any, user_id: int) -> Any:
-    from .server.state import PgPrinciples, TrainingSeason
+    from .server.state import PgPrinciples, PgProfile, TrainingSeason
 
     return _build_agent(
         agent_cfg,
         db,
         principles=PgPrinciples(state, user_id),
+        profile=PgProfile(state, user_id),
         training=TrainingSeason(training, user_id, today=db.today),
     )
 

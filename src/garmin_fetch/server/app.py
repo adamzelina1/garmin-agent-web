@@ -77,7 +77,7 @@ from .auth import AuthError, AuthService, UserStore
 from .ratelimit import RateLimiter
 from .setup_db import agent_role_can_switch_user, ensure_roles
 from .state import (
-    PgPrinciples, TrainingAnchorStore, TrainingWorkoutStore,
+    PgPrinciples, PgProfile, TrainingAnchorStore, TrainingWorkoutStore,
     TrainingSeason, TrainingStore, UserState,
 )
 from .sync_worker import SyncManager
@@ -128,6 +128,7 @@ class ConfigRequest(BaseModel):
     sync_start_date: str | None = None
     reasoning_effort: str | None = None
     training_principles: str | None = None
+    athlete_profile: str | None = None
 
 
 class WorkoutStep(BaseModel):
@@ -416,6 +417,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         data = auth.get_user_config(user["id"])
         state: UserState = request.app.state.state
         data["training_principles"] = PgPrinciples(state, user["id"]).get()
+        data["athlete_profile"] = PgProfile(state, user["id"]).get()
         return data
 
     @app.put("/auth/config")
@@ -441,19 +443,23 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             kwargs["sync_start_date"] = body.sync_start_date
         if body.reasoning_effort is not None:
             kwargs["reasoning_effort"] = body.reasoning_effort
-        # Principles live in ``user_state`` (not the users table), so they are
-        # written separately. They are checked first, and the config save
+        # Principles and profile live in ``user_state`` (not the users table), so
+        # they are written separately. They are checked first, and the config save
         # checks its own fields before writing, so a rejected value never leaves
         # the request half-applied.
         try:
             if body.training_principles is not None:
                 PgPrinciples.clean(body.training_principles)
+            if body.athlete_profile is not None:
+                PgProfile.clean(body.athlete_profile)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         auth.save_user_config(user["id"], **kwargs)
         state: UserState = request.app.state.state
         if body.training_principles is not None:
             PgPrinciples(state, user["id"]).set(body.training_principles)
+        if body.athlete_profile is not None:
+            PgProfile(state, user["id"]).set(body.athlete_profile)
         return {"status": "ok"}
 
     # -- sync -----------------------------------------------------------------
@@ -820,6 +826,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             user_cfg,
             db,
             principles=PgPrinciples(state, user["id"]),
+            profile=PgProfile(state, user["id"]),
             training=TrainingSeason(
                 request.app.state.training, user["id"], today=db.today
             ),

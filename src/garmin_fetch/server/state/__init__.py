@@ -1,6 +1,6 @@
 """Per-account state: agent session/trace and the training season.
 
-* :mod:`.user_state` — ``UserState`` key/value rows and training principles.
+* :mod:`.user_state` — ``UserState`` key/value rows, training principles and profile.
 * :mod:`.training_validation` — plan vocabulary, normalisers, row shapers.
 * :mod:`.training_rules` — pure week math and goal/activity matching.
 * :mod:`.training_workouts` — planned workouts store (+ autocomplete).
@@ -22,11 +22,11 @@ from .training_validation import (
     ACTIVITY_TYPES, PLAN_STATUSES, STEP_KINDS,
 )
 from .training_workouts import TrainingWorkoutStore
-from .user_state import PgPrinciples, UserState
+from .user_state import PgPrinciples, PgProfile, UserState
 
 __all__ = [
     "ACTIVITY_TYPES", "GARMIN_TYPE_MAP", "PLAN_STATUSES",
-    "PgPrinciples", "STEP_KINDS", "TrainingAnchorStore",
+    "PgPrinciples", "PgProfile", "STEP_KINDS", "TrainingAnchorStore",
     "TrainingSeason", "TrainingStore", "TrainingWorkoutStore", "UserState",
     "goal_activities", "goal_workouts",
 ]

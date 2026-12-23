@@ -122,7 +122,7 @@ The UI has four tabs:
 | **Chat** | Streaming conversation with the agent, with charts drawn inline where the answer places them. The whole conversation is kept per account and resumes on reload; **Compact** replaces it with a summary (shown as a note) and **New chat** starts over. A live meter shows the context size. |
 | **Today** | Daily briefing (today's workout with its steps, and the weather), then cards for ACWR, Running ACWR and Pace by HR Zone. Open a card to see the breakdown and history. |
 | **Training Plan** | **Week** view: where the week sits in the season (week N of M, days to the goal), the week's minutes against its target, drag-and-drop workouts with the forecast, and a planned → actual row for completed sessions. **List** view: the next eight weeks. **Goal** edits the goal and its weekly targets. |
-| **Settings** | **Sync**: **Sync now**, **Sync + full re-parse**, the auto-sync toggle, the sync start date (with **Detect from Garmin**) and re-linking the Garmin login. **Preferences**: home city, excluded data types, agent reasoning effort, and training principles. |
+| **Settings** | **Sync**: **Sync now**, **Sync + full re-parse**, the auto-sync toggle, the sync start date (with **Detect from Garmin**) and re-linking the Garmin login. **Preferences**: home city, excluded data types, agent reasoning effort, the athlete profile (free-text background about you, such as diet or injuries) and training principles (rules the agent must follow). |
 
 ![Pace by HR Zone card on the Today tab: learned pace for zones 1 to 5 with uncertainty and minutes of running behind each](images/zone_paces.png)
 
@@ -262,7 +262,7 @@ Every data table is keyed by `(user_id, …)` and has `FORCE ROW LEVEL SECURITY`
 | `training_goal` | The account's one goal: sport, season start date, target date, distance and target time |
 | `training_week` | Per-week targets (minutes, deload flag) keyed by Monday |
 | `training_workout` | Dated workouts with a headline HR zone, structured steps (each with an HR zone or pace) and a status (`planned`, `completed`, `partial` or `skipped`) |
-| `user_state` | Training principles, chat history, tool trace and the season undo snapshot |
+| `user_state` | Athlete profile, training principles, chat history, tool trace and the season undo snapshot |
 
 ## Configuration
 

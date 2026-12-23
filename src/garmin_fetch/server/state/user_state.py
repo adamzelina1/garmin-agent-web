@@ -1,6 +1,6 @@
-"""Per-user agent state (session, principles, trace) in ``user_state``.
+"""Per-user agent state (session, athlete-written texts, trace) in ``user_state``.
 
-The web agent keeps its conversation history, training principles and
+The web agent keeps its conversation history, athlete-written texts and
 tool-call trace as rows in the ``user_state`` table (``user_id`` + ``key`` + ``value``),
 scoped by the same Row-Level Security as every data table, so each account
 reads and writes only its own rows. Nothing user-facing is stored on disk.
@@ -19,12 +19,12 @@ from typing import Any
 from ...db import open_pg_pool
 
 
-_KEY_PRINCIPLES = "training_principles"
 _KEY_SESSION = "web_session"
 _KEY_TRACE = "trace"
 
-#: Length cap on the training principles (free-form markdown the athlete writes).
-_MAX_PRINCIPLES = 4000
+#: Length cap on each free-form text the athlete writes for the agent. Both go
+#: into every turn's prompt.
+_MAX_ATHLETE_TEXT = 4000
 #: How many turns of tool-call trace are kept per user (newest win).
 _MAX_TRACE_RECORDS = 200
 
@@ -118,34 +118,50 @@ class UserState:
         self._pool.close()
 
 
-class PgPrinciples:
-    """DB-backed training principles: the athlete's own standing directives.
+class _AthleteText:
+    """One free-form text the athlete writes in Settings for the agent to read.
 
-    Authored by the athlete in Settings and injected as authoritative coaching guidance the
-    agent must follow. Stored as plain text under the ``training_principles`` key
-    of the user's ``user_state`` row; an empty value deletes the row.
+    Stored as plain text under ``key`` in the user's ``user_state`` rows; an
+    empty value deletes the row. The agent never writes it.
     """
+
+    key: str
+    label: str
 
     def __init__(self, state: UserState, user_id: int) -> None:
         self._state = state
         self._user_id = user_id
 
     def get(self) -> str:
-        return (self._state.get(self._user_id, _KEY_PRINCIPLES) or "").strip()
+        return self._state.get(self._user_id, self.key) or ""
 
-    @staticmethod
-    def clean(text: str) -> str:
+    @classmethod
+    def clean(cls, text: str) -> str:
         """The text as it would be stored; raises ``ValueError`` if too long."""
         text = text.strip()
-        if len(text) > _MAX_PRINCIPLES:
+        if len(text) > _MAX_ATHLETE_TEXT:
             raise ValueError(
-                f"Training principles can have at most {_MAX_PRINCIPLES:,} characters"
+                f"{cls.label} can have at most {_MAX_ATHLETE_TEXT:,} characters"
             )
         return text
 
     def set(self, text: str) -> None:
         text = self.clean(text)
         if text:
-            self._state.set(self._user_id, _KEY_PRINCIPLES, text)
+            self._state.set(self._user_id, self.key, text)
         else:
-            self._state.delete(self._user_id, _KEY_PRINCIPLES)
+            self._state.delete(self._user_id, self.key)
+
+
+class PgPrinciples(_AthleteText):
+    """Training principles: standing directives the agent must follow."""
+
+    key = "training_principles"
+    label = "Training principles"
+
+
+class PgProfile(_AthleteText):
+    """Athlete profile: background facts about the athlete ("I am vegan")."""
+
+    key = "athlete_profile"
+    label = "Athlete profile"
