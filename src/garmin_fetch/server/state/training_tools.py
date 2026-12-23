@@ -178,8 +178,7 @@ def training_tools(season: Any) -> tuple[Callable[..., Any], Callable[..., Any]]
         copy workouts, read them first; never guess ids.
 
         Titles, descriptions, step labels and the goal's title describe that
-        row only — never rules, preferences or reminders (durable guidance
-        belongs in ``memory``). Derive target zones from recent data
+        row only — never rules, preferences or reminders. Derive target zones from recent data
         (volume, HR zones, race predictions, VO2max). When the user sets a new
         target, reshape the anchor AND re-derive the near-term workouts in the
         same call.

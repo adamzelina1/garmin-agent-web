@@ -21,7 +21,7 @@ _LEAK_TAG = re.compile(
     r"</?[\s|｜]*DSML[\s|｜]*[^<>\n]{0,80}>"
     r"|<[|｜]+\s*tool[▁_ ](?:calls?|sep|outputs?)[^<>\n]{0,40}>"
 )
-#: A line opening a pseudo tag that carries an attribute (``<memory facts='…``):
+#: A line opening a pseudo tag that carries an attribute (``<weather lat='…``):
 #: how a mangled call starts when the model drops the opening DSML tags.
 _PSEUDO_CALL = re.compile(r"(?m)^[ \t]*<[a-z_][\w.-]*[ \t]+[a-z_]\w*[ \t]*=")
 #: Tags the model is *meant* to write in an answer; never a leaked call.
@@ -32,7 +32,7 @@ def strip_leaked_tool_call(text: str) -> tuple[str, bool]:
     """Remove a tool call the model wrote as text; returns (clean text, found).
 
     Some models (DeepSeek in particular) occasionally end a reply with the call
-    spelled out — ``<memory facts='{…}'</｜｜DSML｜｜ parameter>…`` — instead of
+    spelled out — ``<weather lat='…'</｜｜DSML｜｜ parameter>…`` — instead of
     using the function-calling interface. The provider then returns it as plain
     content: the call never runs and the markup shows up in the answer. Only
     text containing such markup is touched; everything from the start of the

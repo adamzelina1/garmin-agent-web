@@ -122,7 +122,7 @@ The UI has four tabs:
 | **Chat** | Streaming conversation with the agent, with charts drawn inline where the answer places them. The whole conversation is kept per account and resumes on reload; **Compact** replaces it with a summary (shown as a note) and **New chat** starts over. A live meter shows the context size. |
 | **Today** | Daily briefing (today's workout with its steps, and the weather), then cards for ACWR, Running ACWR and Pace by HR Zone. Open a card to see the breakdown and history. |
 | **Training Plan** | **Week** view: where the week sits in the season (week N of M, days to the goal), the week's minutes against its target, drag-and-drop workouts with the forecast, and a planned → actual row for completed sessions. **List** view: the next eight weeks. **Goal** edits the goal and its weekly targets. |
-| **Settings** | **Sync**: **Sync now**, **Sync + full re-parse**, the auto-sync toggle, the sync start date (with **Detect from Garmin**) and re-linking the Garmin login. **Preferences**: home city, excluded data types, agent reasoning effort, training principles and the agent's long-term memory. |
+| **Settings** | **Sync**: **Sync now**, **Sync + full re-parse**, the auto-sync toggle, the sync start date (with **Detect from Garmin**) and re-linking the Garmin login. **Preferences**: home city, excluded data types, agent reasoning effort, and training principles. |
 
 ![Pace by HR Zone card on the Today tab: learned pace for zones 1 to 5 with uncertainty and minutes of running behind each](images/zone_paces.png)
 
@@ -204,12 +204,11 @@ The agent is built on Pydantic AI and is read-only at every layer:
 | `get_metric_trend` | Several daily metrics side by side, each with its last-7-day average against your normal level |
 | `chart` | Validates a Plotly spec against the query result and returns a chart id; the answer places it with `<chart id="…"/>` and the UI renders it there |
 | `weather` | Live Open-Meteo weather for a day or place the database doesn't cover, as context only (stored activity weather and the home forecast are read with SQL) |
-| `memory` | Long-term notes about the user (never facts that the DB already holds) |
 | `training` | Reads the season: the goal, each week's target with its place in the season, planned workouts and planned-vs-actual coverage |
 | `training_apply` | One atomic, typed edit to the plan (or `undo`) |
 
 The system prompt carries the user's own "today" and their learned zone paces.
-The agent never writes health data: edits to the plan, memory and session go
+The agent never writes health data: edits to the plan and session go
 through the app's own stores. To keep context small, past reasoning is dropped
 from the stored session and tool outputs are trimmed before they are saved.
 Some models occasionally write a tool call into their reply as text; that
@@ -263,7 +262,7 @@ Every data table is keyed by `(user_id, …)` and has `FORCE ROW LEVEL SECURITY`
 | `training_goal` | The account's one goal: sport, season start date, target date, distance and target time |
 | `training_week` | Per-week targets (minutes, deload flag) keyed by Monday |
 | `training_workout` | Dated workouts with a headline HR zone, structured steps (each with an HR zone or pace) and a status (`planned`, `completed`, `partial` or `skipped`) |
-| `user_state` | Agent memory, chat history, tool trace and the season undo snapshot |
+| `user_state` | Training principles, chat history, tool trace and the season undo snapshot |
 
 ## Configuration
 
@@ -337,7 +336,7 @@ src/garmin_fetch/
     sync_worker.py  worker pool, APScheduler cron, backoff
     geocode.py      home city → lat/lon
     setup_db.py     role bootstrap
-    state/          agent memory/session/trace, training season store + agent training tools
+    state/          agent session/trace, training season store + agent training tools
     static/         index.html (the whole frontend)
 docker/initdb/      role bootstrap for a fresh Postgres volume
 ```

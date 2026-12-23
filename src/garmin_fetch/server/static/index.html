@@ -669,7 +669,7 @@
         <span class="spacer"></span>
         <span class="muted hidden" title="How much of this conversation the agent re-reads with each question"><span class="ctx-word">Context </span><span id="ctx-tokens">…</span></span>
         <button id="btn-compact" class="secondary sm" title="Compress this conversation into a summary to cut the context size">Compact</button>
-        <button id="btn-new-chat" class="secondary sm" title="Forget this conversation and start a fresh session (long-term memory is kept)">New chat</button>
+        <button id="btn-new-chat" class="secondary sm" title="Forget this conversation and start a fresh session">New chat</button>
       </div>
       <div class="banner warn hidden" id="llm-missing">Chat is unavailable: set
         <code>LLM_API_KEY</code> (or a local <code>LLM_BASE_URL</code>) in <code>.env</code>
@@ -832,16 +832,12 @@
 
         <section class="set-sec">
           <div><h3>Coach</h3>
-            <p>Principles are instructions the agent must follow. Memory holds facts it has picked up about you in chat.</p></div>
+            <p>Principles are instructions the agent must follow.</p></div>
           <div>
             <button type="button" class="setting-row" id="open-principles">
               <span>Training principles<span class="muted" id="principles-summary">Not set</span></span><span>Edit</span>
             </button>
-            <button type="button" class="setting-row" id="open-memory">
-              <span>Long-term memory<span class="muted" id="memory-summary">No facts yet</span></span><span>Edit</span>
-            </button>
             <textarea id="cfg-principles" class="hidden"></textarea>
-            <textarea id="cfg-memory" class="hidden"></textarea>
             <label for="cfg-reasoning">Reasoning effort<span class="save-state" data-saved-for="cfg-reasoning"></span></label>
             <select id="cfg-reasoning">
               <option value="">Server default</option>
@@ -959,19 +955,19 @@
   </div>
 </div>
 
-<!-- Free-text settings editor (training principles / long-term memory) -->
-<div id="text-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="text-modal-title">
+<!-- Training principles editor -->
+<div id="principles-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="principles-modal-title">
   <div class="modal text-modal">
-    <h3 id="text-modal-title" tabindex="-1">Edit</h3>
+    <h3 id="principles-modal-title" tabindex="-1">Training principles</h3>
     <div class="modal-body">
-      <textarea id="tm-text" aria-labelledby="text-modal-title"></textarea>
-      <div class="muted" id="tm-help"></div>
+      <textarea id="prm-text" aria-labelledby="principles-modal-title" placeholder="e.g. Never schedule two hard days back to back. Long runs on Sunday."></textarea>
+      <div class="muted">Authoritative coaching instructions. The agent follows these when planning, adjusting and evaluating training.</div>
     </div>
-    <div class="banner err hidden modal-err" id="tm-error" role="alert"></div>
+    <div class="banner err hidden modal-err" id="prm-error" role="alert"></div>
     <div class="modal-actions">
       <span class="spacer"></span>
-      <button id="tm-cancel" class="secondary">Cancel</button>
-      <button id="tm-save">Save</button>
+      <button id="prm-cancel" class="secondary">Cancel</button>
+      <button id="prm-save">Save</button>
     </div>
   </div>
 </div>
@@ -3809,7 +3805,7 @@ async function loadZonePaceCard() {
   }
 }
 
-// Saving memory or principles replaces the stored text, so nothing can be
+// Saving the principles replaces the stored text, so nothing can be
 // edited before the stored values are on screen.
 function setConfigReady(on) {
   for (const f of document.querySelectorAll('#tab-settings [id^="cfg-"], #btn-detect-start, .setting-row')) f.disabled = !on;
@@ -3831,8 +3827,7 @@ async function loadSettings() {
     $("cfg-home-country").value = c.home_country || "";
     $("cfg-reasoning").value = c.reasoning_effort || "";
     $("cfg-principles").value = c.training_principles || "";
-    $("cfg-memory").value = memoryToText(c.memory);
-    renderTextSettingSummaries();
+    renderPrinciplesSummary();
     const excluded = new Set(c.excluded_data_types || []);
     const box = $("cfg-excluded");
     box.innerHTML = "";
@@ -3869,95 +3864,35 @@ async function loadSettings() {
   }
 }
 
-// Long-term memory is edited as one "key: value" fact per line; values are
-// flattened to a single line so the textarea round-trips cleanly. Each stored
-// fact also carries the date it was last saved, which the server keeps for
-// lines left unchanged.
-function memoryToText(mem) {
-  return Object.entries(mem || {})
-    .map(([k, f]) => `${k}: ${f.value.replace(/\s+/g, " ").trim()}`)
-    .join("\n");
+// Principles are edited in a pop-up to keep the settings card uncluttered. The
+// hidden textarea holds the loaded value; the modal saves it on its own.
+function openPrinciplesModal() {
+  $("prm-text").value = $("cfg-principles").value;
+  setErr($("prm-error"), "");
+  openDialog($("principles-modal"), $("prm-text"));
 }
 
-function textToMemory(text) {
-  const out = {};
-  for (const raw of (text || "").split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    const i = line.indexOf(":");
-    if (i <= 0) throw new Error('Write each fact as "name: fact". This line has no name: ' + line);
-    const key = line.slice(0, i).trim();
-    if (key in out) throw new Error('"' + key + '" is listed twice. Keep one line for it.');
-    out[key] = line.slice(i + 1).trim();
-  }
-  return out;
-}
+function closePrinciplesModal() { closeDialog($("principles-modal")); }
 
-// Training principles and long-term memory are each edited in a pop-up to keep
-// the settings card uncluttered. The hidden textareas hold the loaded values;
-// the modal edits one field and saves it on its own.
-const TEXT_SETTINGS = {
-  principles: {
-    title: "Training principles",
-    hidden: "cfg-principles",
-    help: "Authoritative coaching instructions. The agent follows these when planning, adjusting and evaluating training.",
-    placeholder: "e.g. Never schedule two hard days back to back. Long runs on Sunday.",
-  },
-  memory: {
-    title: "Long-term memory",
-    hidden: "cfg-memory",
-    help: "One fact per line as key: value (up to 40 facts). The agent also updates these during chat; saving here replaces the whole list. Each fact keeps the date it was last changed, which the agent uses to spot facts that may be out of date.",
-    placeholder: "e.g. injury: left achilles, easing\ngoal: sub-3 marathon in April\nprefers: morning runs",
-  },
-};
-
-let textModalField = null;
-
-function openTextModal(which) {
-  const cfg = TEXT_SETTINGS[which];
-  textModalField = which;
-  $("text-modal-title").textContent = cfg.title;
-  $("tm-help").textContent = cfg.help;
-  $("tm-text").placeholder = cfg.placeholder || "";
-  $("tm-text").value = $(cfg.hidden).value;
-  setErr($("tm-error"), "");
-  openDialog($("text-modal"), $("tm-text"));
-}
-
-function closeTextModal() {
-  textModalField = null;
-  closeDialog($("text-modal"));
-}
-
-async function saveTextModal() {
-  const which = textModalField;
-  if (!which) return;
-  const cfg = TEXT_SETTINGS[which];
-  const value = $("tm-text").value;
-  setErr($("tm-error"), "");
-  const payload = {};
-  const btn = $("tm-save");
+async function savePrinciples() {
+  const value = $("prm-text").value;
+  setErr($("prm-error"), "");
+  const btn = $("prm-save");
   setBusy(btn, "Saving…");
   try {
-    if (which === "memory") payload.memory = textToMemory(value);
-    else payload.training_principles = value;
-    await api("/auth/config", payload, "PUT");
-  } catch (e) { setErr($("tm-error"), e.message); return; } finally { clearBusy(btn); }
-  $(cfg.hidden).value = value;
-  renderTextSettingSummaries();
-  closeTextModal();
-  toast(cfg.title + " saved", { type: "ok" });
+    await api("/auth/config", { training_principles: value }, "PUT");
+  } catch (e) { setErr($("prm-error"), e.message); return; } finally { clearBusy(btn); }
+  $("cfg-principles").value = value;
+  renderPrinciplesSummary();
+  closePrinciplesModal();
+  toast("Training principles saved", { type: "ok" });
 }
 
-function renderTextSettingSummaries() {
+function renderPrinciplesSummary() {
   const principles = $("cfg-principles").value.trim();
   $("principles-summary").textContent = principles
     ? principles.split("\n")[0].slice(0, 60)
     : "Not set";
-  const facts = $("cfg-memory").value.split("\n").filter((l) => l.trim()).length;
-  $("memory-summary").textContent = facts
-    ? `${facts} fact${facts === 1 ? "" : "s"}`
-    : "No facts yet";
 }
 
 async function loadHistory() {
@@ -4232,10 +4167,9 @@ $("cfg-sync-start").addEventListener("change", () => {
 $("btn-detect-start").addEventListener("click", detectStartDate);
 $("btn-relink").addEventListener("click", relinkGarmin);
 wireConfigAutosave();
-$("open-principles").addEventListener("click", () => openTextModal("principles"));
-$("open-memory").addEventListener("click", () => openTextModal("memory"));
-$("tm-save").addEventListener("click", saveTextModal);
-$("tm-cancel").addEventListener("click", closeTextModal);
+$("open-principles").addEventListener("click", openPrinciplesModal);
+$("prm-save").addEventListener("click", savePrinciples);
+$("prm-cancel").addEventListener("click", closePrinciplesModal);
 $("plan-prev").addEventListener("click", () => { planWeekStart.setDate(planWeekStart.getDate() - 7); loadPlan(); });
 $("plan-next").addEventListener("click", () => { planWeekStart.setDate(planWeekStart.getDate() + 7); loadPlan(); });
 $("btn-plan-today").addEventListener("click", () => { planWeekStart = mondayOf(new Date()); loadPlan(); });
@@ -4256,7 +4190,7 @@ $("pm-cancel").addEventListener("click", closePlanModal);
 $("pm-delete").addEventListener("click", deletePlan);
 $("goal-save").addEventListener("click", saveGoal);
 $("goal-cancel").addEventListener("click", closeGoalModal);
-for (const id of ["plan-modal", "goal-modal", "text-modal"]) wireDialog($(id));
+for (const id of ["plan-modal", "goal-modal", "principles-modal"]) wireDialog($(id));
 $("goal-delete").addEventListener("click", deleteGoal);
 $("goal-drawer-close").addEventListener("click", closeGoalDrawer);
 $("goal-drawer").addEventListener("click", (e) => { if (e.target.closest("[data-gd-close]")) closeGoalDrawer(); });

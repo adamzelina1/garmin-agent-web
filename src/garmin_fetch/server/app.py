@@ -34,8 +34,8 @@ API:
 Every data-touching request runs as the read-only PG role with
 ``app.user_id`` set to the authenticated account; Row-Level Security scopes
 all rows even if a future code path drops the agent's statement gate. Agent
-state (long-term memory, conversation history, tool-call trace) is persisted
-per user in the ``user_state`` table, so nothing user-facing lives on disk.
+state (conversation history, tool-call trace) is persisted per user
+in the ``user_state`` table, so nothing user-facing lives on disk.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ from .auth import AuthError, AuthService, UserStore
 from .ratelimit import RateLimiter
 from .setup_db import agent_role_can_switch_user, ensure_roles
 from .state import (
-    PgMemory, PgPrinciples, TrainingAnchorStore, TrainingWorkoutStore,
+    PgPrinciples, TrainingAnchorStore, TrainingWorkoutStore,
     TrainingSeason, TrainingStore, UserState,
 )
 from .sync_worker import SyncManager
@@ -128,7 +128,6 @@ class ConfigRequest(BaseModel):
     sync_start_date: str | None = None
     reasoning_effort: str | None = None
     training_principles: str | None = None
-    memory: dict[str, str] | None = None
 
 
 class WorkoutStep(BaseModel):
@@ -417,7 +416,6 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         data = auth.get_user_config(user["id"])
         state: UserState = request.app.state.state
         data["training_principles"] = PgPrinciples(state, user["id"]).get()
-        data["memory"] = PgMemory(state, user["id"]).get()
         return data
 
     @app.put("/auth/config")
@@ -443,26 +441,19 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             kwargs["sync_start_date"] = body.sync_start_date
         if body.reasoning_effort is not None:
             kwargs["reasoning_effort"] = body.reasoning_effort
-        # Principles and memory live in ``user_state`` (not the users table), so
-        # they are written separately. Both are checked first, and the config save
+        # Principles live in ``user_state`` (not the users table), so they are
+        # written separately. They are checked first, and the config save
         # checks its own fields before writing, so a rejected value never leaves
         # the request half-applied.
         try:
             if body.training_principles is not None:
                 PgPrinciples.clean(body.training_principles)
-            if body.memory is not None:
-                PgMemory.clean_profile(body.memory)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         auth.save_user_config(user["id"], **kwargs)
         state: UserState = request.app.state.state
         if body.training_principles is not None:
             PgPrinciples(state, user["id"]).set(body.training_principles)
-        # Long-term memory is edited here as a whole-profile replace of
-        # {key: value} (the same store the agent writes through), with the fact
-        # cap enforced; unchanged facts keep their saved date.
-        if body.memory is not None:
-            PgMemory(state, user["id"]).replace(body.memory)
         return {"status": "ok"}
 
     # -- sync -----------------------------------------------------------------
@@ -828,7 +819,6 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         return _build_agent(
             user_cfg,
             db,
-            memory=PgMemory(state, user["id"]),
             principles=PgPrinciples(state, user["id"]),
             training=TrainingSeason(
                 request.app.state.training, user["id"], today=db.today
@@ -1028,7 +1018,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
     @app.post("/ask/clear")
     def ask_clear(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
         """Start a fresh session: drop the stored conversation so the next ask
-        resumes with no prior context (long-term memory is kept)."""
+        resumes with no prior context."""
         state: UserState = request.app.state.state
         state.clear_session(user["id"])
         return {"status": "ok"}

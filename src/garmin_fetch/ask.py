@@ -10,7 +10,7 @@ read another account's rows.
 
 Prompting uses Pydantic AI *instructions*, not system prompts: instructions are
 re-sent on every run and never stored in the message history, so a resumed or
-compacted session always gets the current role, date, memory and principles
+compacted session always gets the current role, date and principles
 with no re-stamping of persisted history.
 
 The model/provider is swappable: point ``LLM_BASE_URL`` at Ollama (local,
@@ -19,8 +19,8 @@ data stays on-machine) or leave it unset to use the OpenAI API
 
 ``garmin-ask`` runs a one-shot query, or (with no question argument) an
 interactive session that threads the conversation history through every turn.
-The conversation and the long-term memory profile are persisted per user in
-Postgres (the ``user_state`` table), so a later ``garmin-ask`` resumes where
+The conversation is persisted per user in Postgres (the ``user_state`` table),
+so a later ``garmin-ask`` resumes where
 the last one left off. In the interactive session ``/clear`` wipes the context
 and ``/new`` folds it into a compact summary that seeds a new session.
 """
@@ -52,24 +52,10 @@ from .parser import TYPE_COLUMNS
 from .tool_args import AsList, Loose, compact_schema
 
 
-class _Memory(Protocol):
-    """The durable per-user memory interface (implemented by
-    ``server.state.PgMemory``)."""
-
-    #: Soft cap on the number of facts, used to nudge consolidation.
-    max_facts: int
-
-    def get(self) -> dict[str, Any]: ...
-
-    def update(
-        self, facts: dict[str, Any] | None = None, forget: list[str] | None = None
-    ) -> int: ...
-
-
 class _Principles(Protocol):
     """The athlete-authored training principles (implemented by
-    ``server.state.PgPrinciples``). Unlike memory, these are directives the
-    athlete controls from Settings, not facts the agent records itself."""
+    ``server.state.PgPrinciples``): directives the athlete controls from
+    Settings."""
 
     def get(self) -> str: ...
 
@@ -420,7 +406,6 @@ Query rules:
   descriptive sentence; never paste the spec or the data.
 - `weather` only for a day or place the database does not cover. A stored
   activity has its own weather columns; the home forecast is `weather_forecast`.
-- `memory` for durable facts the user tells you about themselves.
 {training}
 # Output conventions
 
@@ -461,41 +446,6 @@ The newest stored data is from {data_until}, {gap} day(s) before today. For any
 question about NOW ("today", "last night", "this week", "current"), never
 present a value from {data_until} or earlier as today's: say the data is only
 up to {data_until} and reason about the trend instead of inventing values."""
-
-
-def _memory_prompt(memory: _Memory) -> str | None:
-    """The user's durable facts as an instruction section (None when empty)."""
-    facts = memory.get()
-    if not facts:
-        return None
-    lines = "\n".join(
-        f"- **{key}** (saved {fact['updated']}): {fact['value']}"
-        for key, fact in facts.items()
-    )
-    return (
-        "## Long-term memory about this athlete\n\n"
-        "Facts recorded in earlier conversations, each with the date it was "
-        "last saved. Use them to personalise; keep them current with the "
-        "`memory` tool. A fact months old about something that changes (shoes, "
-        "injuries, goals, routines) may be out of date: confirm it with the "
-        "athlete before leaning on it, then re-save it to refresh its date.\n\n"
-        + lines
-        + _memory_fullness(len(facts), memory.max_facts, prompt=True)
-    )
-
-
-def _memory_fullness(total: int, cap: int, *, prompt: bool = False) -> str:
-    """How full the profile is, pushing consolidation near/at the cap. Shared
-    by the memory instruction (``prompt=True``) and the memory tool's reply."""
-    if cap and total >= cap:
-        note = f"Memory is FULL ({total}/{cap} facts): merge or forget keys before adding."
-    elif cap and total >= cap - 5:
-        note = f"Memory is nearly full ({total}/{cap} facts): prefer updating or merging keys."
-    elif prompt:
-        return ""
-    else:
-        return f" ({total} facts)"
-    return f"\n\n{note}" if prompt else f" ({note})"
 
 
 def _principles_prompt(principles: _Principles) -> str | None:
@@ -1989,13 +1939,12 @@ def _register_tools(
     db: ReadOnlyDB,
     *,
     weather: Weather | None,
-    memory: _Memory | None,
     training: _Training | None,
     charts: dict[str, Any] | None,
     on_status: Callable[[str], None] | None,
 ) -> None:
-    """Register every agent tool. Only ``memory`` and ``training_apply`` write, each
-    through its own app store — never through the read-only connection."""
+    """Register every agent tool. Only ``training_apply`` writes, through
+    its own app store — never through the read-only connection."""
 
     #: Chart ids for ``<chart id="…"/>``; unique for the agent's lifetime, so
     #: within every turn.
@@ -2190,46 +2139,6 @@ def _register_tools(
             return weather.query(date_start, date_end, lat, lon, today=db.today())
 
 
-    if memory is not None:
-
-        @tool("Updating memory…", name="memory")
-        def memory_tool(
-            facts: Annotated[dict[str, Any] | None, Loose] = None,
-            forget: Annotated[list[str] | None, AsList] = None,
-        ) -> Any:
-            """Maintain durable facts about the athlete (long-term memory).
-
-            HOLD A HIGH BAR. Store a fact only when it is BOTH durable (still
-            true and useful months from now, in unrelated conversations) AND
-            high-ROI (it changes how you coach): goals, preferences, habits,
-            injuries, equipment, constraints. Never store transient details (a
-            one-off question, a bad night, this week's soreness or schedule),
-            and never database-queryable metrics (VO2max, FTP, LTHR, PRs, zones,
-            resting HR/HRV) — query those fresh. When in doubt, don't. Existing
-            facts are already in your instructions: update the key that covers
-            a topic instead of adding a near-duplicate, and keep the profile small.
-
-            This is a SILENT side effect: call it early and always finish with
-            the full answer to the user's question — never end a turn with only
-            a note that something was saved.
-
-            Only the keys you name change; every other fact stays as it is.
-
-            - ``facts``: {snake_case_key: value} to save. A key that exists is
-              overwritten; each saved fact is dated today (re-save an unchanged
-              fact to mark it as just confirmed).
-            - ``forget``: keys to delete because they are wrong, stale or
-              superseded. To merge overlapping keys, save the merged fact and
-              forget the old keys in the same call.
-            """
-            total = memory.update(facts, forget)
-            parts = []
-            if facts:
-                parts.append("saved: " + ", ".join(facts))
-            if forget:
-                parts.append("forgotten: " + ", ".join(forget))
-            return "; ".join(parts) + _memory_fullness(total, memory.max_facts)
-
     if training is not None:
         # Imported here: ``server`` imports this module, so it cannot be
         # imported at load time (see ``training_tools``).
@@ -2249,7 +2158,6 @@ def build_agent(
     reasoning_effort: str | None = None,
     provider: str | None = None,
     model: Any = None,
-    memory: _Memory | None = None,
     principles: _Principles | None = None,
     weather: Weather | None = None,
     training: _Training | None = None,
@@ -2260,8 +2168,7 @@ def build_agent(
 
     Pass ``model`` (e.g. ``TestModel``) to override the transport. ``provider``
     selects ``openai`` (default, any OpenAI-compatible ``base_url``) or
-    ``gemini``. ``memory`` adds the ``memory`` tool and injects the stored
-    facts; ``principles`` injects the athlete's training principles (read-only);
+    ``gemini``. ``principles`` injects the athlete's training principles (read-only);
     ``training`` adds the ``training`` / ``training_apply`` tools. ``charts`` is a per-request dict
     the ``chart`` tool fills with ``{sql: plotly figure dict}`` so the caller
     can ship each validated figure with the answer.
@@ -2277,7 +2184,7 @@ def build_agent(
             reasoning_effort=reasoning_effort,
         )
     # Instructions (not system prompts): re-evaluated on every run and never
-    # stored in the history, so date/zone paces/memory/principles are always
+    # stored in the history, so date/zone paces/principles are always
     # current.
     agent = Agent(
         model,
@@ -2289,13 +2196,11 @@ def build_agent(
     )
     agent.instructions(lambda: _date_prompt(db))
     agent.instructions(lambda: _zone_pace_prompt(db))
-    if memory is not None:
-        agent.instructions(lambda: _memory_prompt(memory))
     if principles is not None:
         agent.instructions(lambda: _principles_prompt(principles))
 
     _register_tools(
-        agent, db, weather=weather, memory=memory, training=training,
+        agent, db, weather=weather, training=training,
         charts=charts, on_status=on_status,
     )
 
@@ -2303,7 +2208,7 @@ def build_agent(
     def _reject_leaked_tool_call(ctx: RunContext[None], output: str) -> str:
         """Send a reply that spelled a tool call out as text back to the model.
 
-        Such a call never ran (typically a ``memory`` write tacked onto the
+        Such a call never ran (typically a write tacked onto the
         answer), so the model gets one chance to make it properly. If it leaks
         again the markup is simply cut — a cosmetic slip must not fail the turn.
         """
@@ -2315,7 +2220,7 @@ def build_agent(
         if ctx.retry < ctx.max_retries:
             raise ModelRetry(
                 "Your reply ended with a tool call written out as text (markup "
-                "such as `<memory …>` / DSML tags), so that call was NOT "
+                "such as DSML tags), so that call was NOT "
                 "executed. If you still want it, make it now through the "
                 "function-calling interface. "
                 + (
@@ -2336,7 +2241,6 @@ def _build_agent(
     cfg: dict[str, str],
     db: ReadOnlyDB,
     *,
-    memory: Any | None = None,
     principles: Any | None = None,
     training: Any | None = None,
     charts: dict[str, Any] | None = None,
@@ -2356,7 +2260,6 @@ def _build_agent(
         api_key=api_key,
         reasoning_effort=cfg.get("llm_reasoning_effort") or None,
         provider=cfg.get("llm_provider") or None,
-        memory=memory,
         principles=principles,
         weather=Weather.from_config(cfg),
         training=training,
@@ -2444,9 +2347,9 @@ def _pick_answer(result: Any) -> str:
     """Return the answer text for a completed run, salvaging a lost reply.
 
     The final model response is normally the answer. But a model can emit its
-    real (long) reply in the *same* response as a side-effect tool call — most
-    often ``memory`` — and then finish with a bare acknowledgement once that
-    tool returns ("Noted in memory…"). The server suppresses text that
+    real (long) reply in the *same* response as a side-effect tool call
+    and then finish with a bare acknowledgement once that tool returns ("Plan
+    updated."). The server suppresses text that
     accompanies a tool call as pre-tool narration, so trusting
     ``result.output`` verbatim would drop the actual answer. When the final
     reply is trivially short and an earlier reply from *this run* is
@@ -2683,12 +2586,11 @@ def _open_state(cfg: dict[str, Any]) -> tuple[ReadOnlyDB, Any, Any, int, dict[st
 
 
 def _cli_agent(agent_cfg: dict[str, Any], db: ReadOnlyDB, state: Any, training: Any, user_id: int) -> Any:
-    from .server.state import PgMemory, PgPrinciples, TrainingSeason
+    from .server.state import PgPrinciples, TrainingSeason
 
     return _build_agent(
         agent_cfg,
         db,
-        memory=PgMemory(state, user_id),
         principles=PgPrinciples(state, user_id),
         training=TrainingSeason(training, user_id, today=db.today),
     )
