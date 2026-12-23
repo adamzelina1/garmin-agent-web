@@ -416,8 +416,10 @@ Query rules:
 - `chart` when the user asks for a chart. On `OK: chart c1`, put
   `<chart id="c1"/>` on its own line where the chart belongs, with one
   descriptive sentence; never paste the spec or the data.
-- `weather` only for a day or place the database does not cover. A stored
-  activity has its own weather columns; the home forecast is `weather_forecast`.
+- `weather` for a day or place the database does not cover, and for one day hour
+  by hour when the time of day matters (what to wear, when the rain comes): never
+  guess an hour from the day's min/max. A stored activity has its own weather
+  columns; the home forecast by day is `weather_forecast`.
 {training}
 # Output conventions
 
@@ -740,9 +742,12 @@ def _chart_ranges(spec: dict[str, Any], result: dict[str, Any]) -> str:
             if isinstance(r[i], int | float) and not isinstance(r[i], bool)
         ]
         if vals:
-            parts.append(
-                f"{col} {vals[0]:g} -> {vals[-1]:g}, min {min(vals):g}, max {max(vals):g}"
+            unit = _pace_unit(col, vals)
+            first, last, low, high = (
+                f"{v:g}" if unit is None else _fmt_pace(v * unit)
+                for v in (vals[0], vals[-1], min(vals), max(vals))
             )
+            parts.append(f"{col} {first} -> {last}, min {low}, max {high}")
     return "; " + "; ".join(parts) if parts else ""
 
 
@@ -783,6 +788,54 @@ def _fmt_pace(min_per_km: Any) -> str | None:
         return None
     total = int(round(float(min_per_km) * 60))
     return f"{total // 60}:{total % 60:02d} /km"
+
+
+#: Result columns holding a running pace, by name: the stored columns and the
+#: aliases models give them (``pace``, ``avg_pace``, ``sec_per_km``, ...), but
+#: not values derived from one (a pace change, slope or correlation).
+_PACE_COLUMN = re.compile(r"pace|(?:^|_)(?:min|sec|s)_(?:per_)?km(?![a-z])", re.IGNORECASE)
+_NOT_PACE_COLUMN = re.compile(
+    r"(?:^|_)(?:hr|spm|pct|diff|delta|change|gain|slope|corr|r|ratio|sd|std|stddev|z)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def _pace_unit(column: str, values: list[Any]) -> float | None:
+    """What to multiply a pace column's values by to get min/km, or None when
+    the column is not a pace. The unit is told by size: decimal min/km or
+    seconds/km. Whole numbers of minutes are left alone (the minutes half of a
+    pace the query already split)."""
+    if not _PACE_COLUMN.search(column) or _NOT_PACE_COLUMN.search(column):
+        return None
+    nums = sorted(v for v in values if isinstance(v, int | float) and v > 0)
+    if not nums:
+        return None
+    typical = nums[len(nums) // 2]
+    if 2 <= typical < 30 and any(v != int(v) for v in nums):
+        return 1.0
+    return 1 / 60 if 100 <= typical < 1800 else None
+
+
+def _format_paces(result: dict[str, Any]) -> dict[str, Any]:
+    """A ``run_sql`` result with its pace columns as ``M:SS /km``: read as a
+    decimal, 5.46 min/km (5:28) gets quoted as 5:46."""
+    rows = result["rows"]
+    units = {
+        i: unit for i, col in enumerate(result["columns"])
+        if (unit := _pace_unit(col, [r[i] for r in rows])) is not None
+    }
+    if not units:
+        return result
+    return {
+        **result,
+        "rows": [
+            [
+                _fmt_pace(v * units[i]) if i in units and isinstance(v, int | float) else v
+                for i, v in enumerate(row)
+            ]
+            for row in rows
+        ],
+    }
 
 
 def _fmt_cadence(per_leg: Any, running: bool) -> str | None:
@@ -1024,10 +1077,8 @@ class ReadOnlyDB:
                 (day,),
             ).fetchone()
             activities = conn.execute(
-                "SELECT activity_id, activity_name, activity_type, "
-                "start_time_local, duration_hours, distance_km, avg_hr, "
-                "max_hr, pace_min_km, training_load "
-                "FROM activity_summaries WHERE start_date = %s "
+                f"SELECT {_ACTIVITY_COLUMNS} FROM activity_summaries "
+                "WHERE start_date = %s "
                 "ORDER BY start_time_local DESC NULLS LAST",
                 (day,),
             ).fetchall()
@@ -1048,7 +1099,7 @@ class ReadOnlyDB:
         return {
             "calendar_date": day,
             "metrics": metrics,
-            "activities": _jsonify_rows([dict(r) for r in activities]),
+            "activities": [_format_activity(r) for r in activities],
             "running": _jsonify_rows([dict(r) for r in running]),
         }
 
@@ -1525,6 +1576,15 @@ class Weather:
         "wind_speed_10m_max": "wind_max_kmh",
         "weather_code": "condition_code",
     }
+    #: Added when a single day is asked for.
+    _HOURLY_ALIASES = {
+        "temperature_2m": "temp_c",
+        "apparent_temperature": "feels_like_c",
+        "precipitation": "precip_mm",
+        "precipitation_probability": "precip_chance_pct",
+        "wind_speed_10m": "wind_kmh",
+        "weather_code": "condition_code",
+    }
 
     def __init__(
         self, *, default_lat: float | None = None, default_lon: float | None = None
@@ -1571,7 +1631,8 @@ class Weather:
         Up to ``PAST_DAYS`` back and ``FORECAST_DAYS`` ahead comes from the
         forecast endpoint (one request, a range may span today); older ranges
         from the historical archive. With no dates the forecast from today
-        onward is returned. Raises
+        onward is returned. A single day also gets ``hourly`` values, in the
+        location's local time. Raises
         ``ValueError`` with a model-facing message on invalid input. ``today``
         is the user's date (default: the machine's).
         """
@@ -1603,6 +1664,8 @@ class Weather:
             "daily": self._DAILY_FIELDS,
             "timezone": "auto",
         }
+        if start == end:
+            params["hourly"] = ",".join(self._HOURLY_ALIASES)
         forecast_end = today + timedelta(days=self.FORECAST_DAYS - 1)
         if end > forecast_end:
             raise ValueError(
@@ -1629,7 +1692,8 @@ class Weather:
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise ValueError(f"weather service unavailable: {exc}") from exc
-        daily = resp.json().get("daily") or {}
+        body = resp.json()
+        daily = body.get("daily") or {}
         days: list[dict[str, Any]] = []
         for i, day in enumerate(daily.get("time") or []):
             if start <= date.fromisoformat(day) <= end:
@@ -1638,14 +1702,33 @@ class Weather:
                     series = daily.get(field) or []
                     row[alias] = series[i] if i < len(series) else None
                 days.append(row)
-        return {
+        out: dict[str, Any] = {
             "source": "historical" if url == self.ARCHIVE_URL else "forecast",
             "location": {"lat": lat, "lon": lon},
             "days": days,
             "note": (
-                "Open-Meteo daily values; metric units (degC, mm, km/h). "
+                "Open-Meteo values; metric units (degC, mm, km/h). "
                 f"Request covered {start.isoformat()}..{end.isoformat()}."
             ),
+        }
+        if start == end:
+            out["hourly"] = self._hourly(body.get("hourly") or {}, start.isoformat())
+        return out
+
+    def _hourly(self, hourly: dict[str, Any], day: str) -> dict[str, Any]:
+        """``day``'s hours as columns + rows, without fields that have no
+        values (the archive has no chance of rain)."""
+        hours = [
+            (i, t[11:16]) for i, t in enumerate(hourly.get("time") or [])
+            if t.startswith(day)
+        ]
+        fields = {
+            alias: series for field, alias in self._HOURLY_ALIASES.items()
+            if (series := hourly.get(field)) and any(series[i] is not None for i, _ in hours)
+        }
+        return {
+            "columns": ["time", *fields],
+            "rows": [[t, *(series[i] for series in fields.values())] for i, t in hours],
         }
 
 
@@ -2030,8 +2113,10 @@ def _register_tools(
     def run_sql(sql: str) -> Any:
         """Run one read-only SQL query (SELECT / WITH / EXPLAIN only) and return
         its columns and rows as JSON. Results are capped at 500 rows (and at
-        an output size limit: aggregate or pick fewer columns when cut)."""
-        return _fit_result(db.run_sql(sql))
+        an output size limit: aggregate or pick fewer columns when cut).
+        Pace columns are stored as decimals but come back as M:SS /km, ready
+        to quote; keep "pace" in the alias of any pace you compute."""
+        return _fit_result(_format_paces(db.run_sql(sql)))
 
     @tool("Fetching day summary…")
     def get_day_summary(calendar_date: str) -> Any:
@@ -2095,7 +2180,10 @@ def _register_tools(
         Args:
             activity_id: the activity; omit for the most recent one.
             bucket_s: series bucket in seconds (default 60, widened to at most
-                200 buckets); smaller (e.g. 15) resolves short efforts.
+                200 buckets). A bucket averages away anything shorter than
+                itself: for strides or sprints (15-30 s), call again with
+                bucket_s=5 over the stretch that should hold them before
+                saying whether or how they were run.
             from_s: start of a stretch to analyse, in seconds of elapsed time.
                 With from_s and/or to_s the series covers only that stretch and
                 a `window` summary is added (duration, km, pace, HR, cadence,
@@ -2156,7 +2244,9 @@ def _register_tools(
             lon: float | None = None,
         ) -> Any:
             """Return daily Open-Meteo weather (min/max degC, precip mm, max wind
-            km/h, WMO condition code).
+            km/h, WMO condition code). For a single day (``date_start`` =
+            ``date_end``) it adds that day hour by hour: temperature, feels-like,
+            rain and its chance, wind.
 
             ``date_start``/``date_end`` are inclusive YYYY-MM-DD bounds, any
             range up to 92 days long from the past to 16 days ahead (it may

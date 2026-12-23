@@ -203,7 +203,7 @@ The agent is built on Pydantic AI and is read-only at every layer:
 | `get_day_summary`, `get_recent_activities`, `get_activity_detail` | Fast helpers for common questions, no SQL needed |
 | `get_metric_trend` | Several daily metrics side by side, each with its last-7-day average against your normal level |
 | `chart` | Validates a Plotly spec against the query result and returns a chart id; the answer places it with `<chart id="…"/>` and the UI renders it there |
-| `weather` | Live Open-Meteo weather for a day or place the database doesn't cover, as context only (stored activity weather and the home forecast are read with SQL) |
+| `weather` | Live Open-Meteo weather for a day or place the database doesn't cover, hour by hour for a single day, as context only (stored activity weather and the home forecast are read with SQL) |
 | `training` | Reads the season: the goal, each week's target with its place in the season, planned workouts and planned-vs-actual coverage |
 | `training_apply` | One atomic, typed edit to the plan (or `undo`) |
 
