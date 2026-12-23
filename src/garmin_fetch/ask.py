@@ -34,7 +34,7 @@ import math
 import re
 from argparse import ArgumentParser
 from contextlib import contextmanager
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Callable, Iterable, Protocol
 
@@ -451,7 +451,12 @@ _TRAINING_BULLET = """\
 
 #: The date + data-span note, re-rendered on every run (a dynamic instruction),
 #: so a long-lived agent or a resumed session never has a stale "today".
-_DATE_PROMPT = "Today is {today}. Stored data covers {span}."
+_DATE_PROMPT = (
+    "Today is {today}. Stored data covers {span}. Each user message starts with "
+    "the athlete's local date and time in brackets, added by the app: it tells "
+    "you when something was said and, on the latest message, what time it is "
+    "now. Never write one yourself."
+)
 
 #: Appended when the newest stored data is older than today.
 _STALENESS_PROMPT = """\
@@ -502,7 +507,8 @@ _SUMMARY_LABEL = "This is a compact summary of our previous conversation. Read i
 _COMPACT_INSTRUCTION = """\
 Condense the conversation so far into a compact but complete summary that will
 seed a new session. Capture the user's questions, anything they stated about
-themselves, and every key finding or number that came up (always with its unit).
+themselves, and every key finding or number that came up (always with its unit
+and the date it was said or refers to, never "today" or "yesterday").
 Drop tool-call details, intermediate reasoning and redundancy. Do NOT call any
 tools. Return ONLY the summary, with no preamble or commentary."""
 
@@ -2523,33 +2529,72 @@ def _pick_answer(result: Any) -> str:
 def _record_turn(
     cfg: dict[str, str],
     question: str,
-    result: Any,
+    run: Any,
     *,
     trace_writer: Any,
-    answer: str | None = None,
+    seconds: float,
+    answer: str = "",
+    error: str | None = None,
 ) -> None:
     """Append a trace entry for this turn via ``trace_writer`` (which persists
-    the record to the per-user ``user_state`` ``trace`` key)."""
+    the record to the per-user ``user_state`` ``trace`` key). ``run`` is the
+    run's result or, for a turn that did not finish (``error`` says why), the
+    unfinished run: None when it never started."""
     from .trace import build_trace_record
 
-    if answer is None:
-        answer = _final_answer(result)
-    record = build_trace_record(
+    trace_writer(build_trace_record(
         question,
-        result.new_messages(),
+        run.new_messages() if run is not None else [],
         answer=answer,
         model=cfg.get("llm_model", ""),
-        usage=_result_usage(result),
-    )
-    trace_writer(record)
+        usage=_result_usage(run),
+        seconds=seconds,
+        error=error,
+    ))
+
+
+#: The local date and time the model sees in front of each user message.
+_STAMP = re.compile(r"^\[[A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
+
+
+def _stamp(text: str, moment: datetime, offset: timedelta | None) -> str:
+    """``text`` behind its local date and time (the machine's zone when the
+    account's ``offset`` is unknown)."""
+    local = moment.astimezone() if offset is None else moment.astimezone(timezone(offset))
+    return f"[{local:%a %Y-%m-%d %H:%M}] {text}"
+
+
+def _stamp_now(question: str, offset: timedelta | None) -> str:
+    """A new question as the model gets it."""
+    return _stamp(question, datetime.now(timezone.utc), offset)
+
+
+def _stamp_history(messages: list[Any], offset: timedelta | None) -> list[Any]:
+    """A stored conversation as the model gets it: every user message behind
+    the local time it was sent. A chat can run for weeks, and without this the
+    model takes last week's "today" for today. Only ever added on the way out
+    (``_prune_session_messages`` takes it off again before saving)."""
+    from dataclasses import replace
+
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    return [
+        replace(msg, parts=[
+            replace(p, content=_stamp(p.content, p.timestamp, offset))
+            if isinstance(p, UserPromptPart) and isinstance(p.content, str) else p
+            for p in msg.parts
+        ]) if isinstance(msg, ModelRequest) else msg
+        for msg in messages
+    ]
 
 
 
-def compact(agent: Any, messages: list[Any]) -> list[Any]:
+def compact(agent: Any, messages: list[Any], offset: timedelta | None) -> list[Any]:
     """Fold a conversation into a one-message summary history.
 
     The instructions are not part of the history, so the summary (as a user
-    message) is all a new session needs. Returns ``messages`` unchanged when
+    message) is all a new session needs. ``offset`` is the account's UTC
+    offset, for the dates in it. Returns ``messages`` unchanged when
     there is nothing to compact or the model returns an empty summary; a model
     failure propagates to the caller.
     """
@@ -2558,7 +2603,9 @@ def compact(agent: Any, messages: list[Any]) -> list[Any]:
     if not messages:
         return messages
     summary = str(
-        agent.run_sync(_COMPACT_INSTRUCTION, message_history=messages).output
+        agent.run_sync(
+            _COMPACT_INSTRUCTION, message_history=_stamp_history(messages, offset)
+        ).output
     ).strip()
     if not summary:
         return messages
@@ -2636,7 +2683,8 @@ def _resolve_session_charts(messages: list[Any]) -> list[Any]:
 def _prune_session_messages(messages: list[Any]) -> list[Any]:
     """Slim the stored history that every later model request re-sends.
 
-    User prompts, assistant text and tool-call identities are kept intact; a
+    User prompts (without the time the model saw in front of them, see
+    ``_stamp_history``), assistant text and tool-call identities are kept; a
     long ``ToolReturnPart`` (SQL rows, schemas, agendas) is replaced by its
     head plus a marker, so resumed sessions stay light. The model re-queries
     when it needs the data again.
@@ -2660,11 +2708,14 @@ def _prune_session_messages(messages: list[Any]) -> list[Any]:
 
     from pydantic_ai.messages import (
         ModelRequest, ModelResponse, TextPart, ThinkingPart, ToolReturnPart,
+        UserPromptPart,
     )
 
     messages = _resolve_session_charts(messages)
 
     def prune(part: Any) -> Any:
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+            return replace(part, content=_STAMP.sub("", part.content))
         if not isinstance(part, ToolReturnPart):
             return part
         content = part.content if isinstance(part.content, str) else str(part.content)
@@ -2720,16 +2771,60 @@ def _cli_agent(agent_cfg: dict[str, Any], db: ReadOnlyDB, state: Any, training: 
     )
 
 
+def _cli_turn(
+    cfg: dict[str, str],
+    agent: Any,
+    question: str,
+    history: list[Any],
+    *,
+    offset: timedelta | None,
+    trace_writer: Any,
+) -> tuple[str, list[Any]]:
+    """Run and trace one terminal turn; returns (answer, whole conversation).
+    A turn that fails is traced too, then raises."""
+    import asyncio
+    import time
+
+    async def run() -> tuple[str, list[Any]]:
+        started, agent_run = time.monotonic(), None
+
+        def record(run: Any, **outcome: Any) -> None:
+            _record_turn(
+                cfg, question, run, trace_writer=trace_writer,
+                seconds=time.monotonic() - started, **outcome,
+            )
+
+        try:
+            async with agent.iter(
+                _stamp_now(question, offset),
+                message_history=_stamp_history(history, offset) or None,
+            ) as agent_run:
+                async for _ in agent_run:
+                    pass
+            result = agent_run.result
+            answer = _final_answer(result)
+        except Exception as exc:
+            record(agent_run, error=_error_text(exc))
+            raise
+        record(result, answer=answer)
+        return answer, result.all_messages()
+
+    return asyncio.run(run())
+
+
+def _error_text(exc: BaseException) -> str:
+    """What went wrong, with its type: some messages mean nothing alone (or are empty)."""
+    return f"{type(exc).__name__}: {exc}".removesuffix(": ")
+
+
 def _ask(cfg: dict[str, str], question: str) -> str:
     db, state, training, user_id, agent_cfg = _open_state(cfg)
     try:
-        result = _cli_agent(agent_cfg, db, state, training, user_id).run_sync(question)
-        answer = _final_answer(result)
-        _record_turn(
-            cfg, question, result, answer=answer,
+        return _cli_turn(
+            cfg, _cli_agent(agent_cfg, db, state, training, user_id), question, [],
+            offset=db.utc_offset,
             trace_writer=lambda r: state.append_trace(user_id, r),
-        )
-        return answer
+        )[0]
     finally:
         db.close()
         state.close()
@@ -2773,20 +2868,18 @@ def _ask_session(cfg: dict[str, str]) -> None:
             try:
                 if low == "/new":
                     n_before = len(history)
-                    history = compact(agent, history)
+                    history = compact(agent, history, db.utc_offset)
                     state.set_session_messages(user_id, history)
                     print(f"Compacted {n_before} message(s) into {len(history)}.")
                     continue
-                result = agent.run_sync(prompt, message_history=history or None)
+                answer, messages = _cli_turn(
+                    cfg, agent, prompt, history, offset=db.utc_offset,
+                    trace_writer=lambda r: state.append_trace(user_id, r),
+                )
             except Exception as exc:  # noqa: BLE001 - keep the session alive
                 print(f"error: {exc}")
                 continue
-            answer = _final_answer(result)
-            _record_turn(
-                cfg, prompt, result, answer=answer,
-                trace_writer=lambda r: state.append_trace(user_id, r),
-            )
-            history = _prune_session_messages(result.all_messages())
+            history = _prune_session_messages(messages)
             state.set_session_messages(user_id, history)
             print(answer)
     finally:

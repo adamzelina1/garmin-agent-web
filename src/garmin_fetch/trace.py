@@ -6,6 +6,10 @@ tool returns (outputs/outcome), in order, plus the model's final answer. The
 aim is an inspectable record for tuning the tools — what the model asked for
 and what each tool actually returned.
 
+A turn that failed or was stopped is recorded too, with an ``error`` and
+whatever steps it got through. ``seconds`` is how long the turn took and each
+step's ``at_s`` how far into it the step happened (a reply's: when it started).
+
 Turns are stored per user in Postgres (the ``user_state`` table's ``trace``
 key); ``garmin-trace`` prints that transcript. ``garmin-trace --failures`` summarises
 where the agent struggles with its tools: every failed tool call (an
@@ -61,29 +65,41 @@ def summarize(messages: list[Any]) -> list[dict[str, Any]]:
     )
 
     steps: list[dict[str, Any]] = []
+    started = next(
+        (p.timestamp for m in messages for p in m.parts if isinstance(p, UserPromptPart)), None
+    )
+
+    def add(step: dict[str, Any], moment: datetime | None) -> None:
+        if started is not None and moment is not None:
+            step["at_s"] = round((moment - started).total_seconds(), 1)
+        steps.append(step)
+
     for message in messages:
         if isinstance(message, ModelRequest):
             for part in message.parts:
                 if isinstance(part, UserPromptPart):
-                    steps.append(
-                        {"kind": "prompt", "content": _clip(str(part.content), _MAX_PAYLOAD)}
+                    add(
+                        {"kind": "prompt", "content": _clip(str(part.content), _MAX_PAYLOAD)},
+                        part.timestamp,
                     )
                 elif isinstance(part, ToolReturnPart):
-                    steps.append(
+                    add(
                         {
                             "kind": "tool_return",
                             "tool": part.tool_name,
                             "outcome": part.outcome,
                             "content": _clip(str(part.content), _MAX_PAYLOAD),
-                        }
+                        },
+                        part.timestamp,
                     )
                 elif isinstance(part, RetryPromptPart):
-                    steps.append(
+                    add(
                         {
                             "kind": "retry",
                             "tool": getattr(part, "tool_name", None) or "",
                             "content": _clip(str(part.content), 1000),
-                        }
+                        },
+                        part.timestamp,
                     )
         elif isinstance(message, ModelResponse):
             for part in message.parts:
@@ -92,7 +108,7 @@ def summarize(messages: list[Any]) -> list[dict[str, Any]]:
                         raw: Any = part.args.model_dump()
                     else:
                         raw = str(part.args)
-                    steps.append(
+                    add(
                         {
                             "kind": "tool_call",
                             "tool": part.tool_name,
@@ -100,11 +116,13 @@ def summarize(messages: list[Any]) -> list[dict[str, Any]]:
                                 json.dumps(raw, ensure_ascii=False, default=str),
                                 2000,
                             ),
-                        }
+                        },
+                        message.timestamp,
                     )
                 elif isinstance(part, TextPart):
-                    steps.append(
-                        {"kind": "text", "content": _clip(str(part.content), 300)}
+                    add(
+                        {"kind": "text", "content": _clip(str(part.content), 300)},
+                        message.timestamp,
                     )
     return steps
 
@@ -131,16 +149,20 @@ def build_trace_record(
     model: str = "",
     usage: Any | None = None,
     *,
-    _ts: str | None = None,
+    seconds: float,
+    error: str | None = None,
 ) -> dict[str, Any]:
     """Build one JSON-safe trace record (without writing it anywhere)."""
     record = {
-        "ts": _ts or datetime.now().astimezone().isoformat(timespec="seconds"),
+        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
         "question": question,
         "model": model,
         "steps": summarize(messages),
         "answer": _clip(answer, _MAX_PAYLOAD),
+        "seconds": round(seconds, 1),
     }
+    if error is not None:
+        record["error"] = _clip(error, 1000)
     if (usage_summary := _usage_summary(usage)) is not None:
         record["usage"] = usage_summary
     return record
@@ -280,7 +302,8 @@ def _when(record: dict[str, Any]) -> str:
 
 
 def failure_report(records: list[dict[str, Any]], *, full: bool = False) -> list[str]:
-    """Summarise every failed tool call in ``records``: totals, a per-tool
+    """Summarise what went wrong in ``records``: the turns that never finished
+    (newest first), then every failed tool call: totals, a per-tool
     failure rate, then each failure pattern (most frequent first) with its
     quoted variants and example turns. ``unrecovered`` counts failures the
     agent never followed with a working call of that tool in the same turn —
@@ -323,8 +346,18 @@ def failure_report(records: list[dict[str, Any]], *, full: bool = False) -> list
     for tool in sorted(calls.keys() | failed.keys(), key=lambda t: (-failed[t], -calls[t], t)):
         rate = f"{failed[tool] / calls[tool]:6.1%}" if calls[tool] else "     —"
         lines.append(f"  {tool:<24} {calls[tool]:>5} calls {failed[tool]:>5} failed {rate}")
+    unfinished = [r for r in records if r.get("error")]
+    if unfinished:
+        lines += ["", f"Turns that did not finish: {len(unfinished)}"]
+        for record in reversed(unfinished if full else unfinished[-10:]):
+            question = record.get("question", "")
+            lines.append(
+                f"  [{_when(record)}] after {record['seconds']:g}s: "
+                f"{_first_line(record['error'])}"
+            )
+            lines.append(f"    Q> {question if full else _clip(question, 120)}")
     if not groups:
-        lines += ["", "No failures."]
+        lines += ["", "No failed tool calls."]
         return lines
 
     lines += ["", "Failure patterns (most frequent first):"]
@@ -355,6 +388,8 @@ def failure_report(records: list[dict[str, Any]], *, full: bool = False) -> list
 def _render_body(record: dict[str, Any], limit: int | None) -> list[str]:
     """Render one record's usage + steps + answer (no question header)."""
     lines: list[str] = []
+    if "seconds" in record:
+        lines.append(f"  [time] {record['seconds']:g}s")
     usage = record.get("usage")
     if usage:
         ratio = usage.get("cache_hit_ratio", 0.0) or 0.0
@@ -369,14 +404,15 @@ def _render_body(record: dict[str, Any], limit: int | None) -> list[str]:
         )
     for step in record.get("steps", []):
         kind = step.get("kind")
+        at = f"{step['at_s']:g}s " if "at_s" in step else ""
         if kind == "tool_call":
             args = step.get("args") or ""
             shown = args if limit is None else _clip(args, limit)
-            lines.append(f"  -> {step.get('tool')}({shown})")
+            lines.append(f"  -> {at}{step.get('tool')}({shown})")
         elif kind == "tool_return":
             content = step.get("content") or ""
             shown = content if limit is None else _clip(content, limit)
-            prefix = f"  <- {step.get('tool')} [{step.get('outcome', 'success')}]"
+            prefix = f"  <- {at}{step.get('tool')} [{step.get('outcome', 'success')}]"
             if limit is None or "\n" not in content:
                 lines.append(prefix + " " + shown)
             else:
@@ -393,6 +429,8 @@ def _render_body(record: dict[str, Any], limit: int | None) -> list[str]:
         shown = answer if limit is None else _clip(answer, limit)
         lines.append("== answer")
         lines.append(shown)
+    if record.get("error"):
+        lines.append(f"== did not finish: {record['error']}")
     return lines
 
 
@@ -435,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--failures",
         action="store_true",
-        help="summarise failed tool calls by tool and error pattern instead of "
+        help="summarise unfinished turns, and failed tool calls by tool and error pattern, instead of "
         "printing the transcript",
     )
     parser.add_argument(

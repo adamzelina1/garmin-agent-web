@@ -27,6 +27,7 @@ API:
 - ``PATCH|DELETE /training/anchor`` — patch (or create) / delete the goal and week targets (JWT)
 - ``POST /ask``             — run the read-only agent over SSE (JWT, per-user rows)
 - ``GET  /ask/history``     — the stored conversation for the caller (JWT)
+- ``POST /ask/stop``        — stop the question being answered (JWT)
 - ``POST /ask/clear``       — drop the stored conversation, fresh session (JWT)
 - ``POST /ask/compact``     — fold the stored conversation into a summary (JWT)
 - ``POST /ask/chart``       — render a chart spec to Plotly JSON (JWT)
@@ -40,9 +41,12 @@ in the ``user_state`` table, so nothing user-facing lives on disk.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -51,16 +55,26 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from pydantic_ai.messages import (
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ToolCallPart,
+)
 
 from ..ask import (
     _SUMMARY_LABEL,
     ReadOnlyDB,
     _build_agent,
     _build_chart_figure,
+    _error_text,
     _final_answer,
     _messages_token_estimate,
     _prune_session_messages,
     _record_turn,
+    _stamp_history,
+    _stamp_now,
     account_agent_cfg,
     compact,
 )
@@ -85,6 +99,18 @@ from .sync_worker import SyncManager
 logger = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+#: A turn still running after this long is given up on: with nobody connected
+#: there is nobody to press Stop.
+_TURN_TIMEOUT_S = 600
+
+
+@dataclass
+class _Turn:
+    """A question being answered right now."""
+
+    question: str
+    task: asyncio.Task[None]
 
 
 # -- Request bodies ----------------------------------------------------------
@@ -286,6 +312,8 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         app.state.workouts = training.workouts
         app.state.anchor = training.anchor
         app.state.cfg = cfg
+        #: The running turn of each account that has one, by user id.
+        app.state.turns = {}
         # Shared pools: one for the app role's per-user reads, one for the
         # agent role. Both scope every transaction to a user, so sharing a
         # connection across requests can't leak rows between accounts.
@@ -298,6 +326,11 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         try:
             yield
         finally:
+            running = [turn.task for turn in app.state.turns.values()]
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.wait(running)
             sync.shutdown()
             app.state.agent_pool.close()
             app.state.pool.close()
@@ -834,33 +867,26 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             on_status=on_status,
         )
 
-    def _turn_history(request: Request, user: dict) -> list[Any] | None:
-        """The stored session a turn resumes from (None for a fresh one).
+    def _stored_history(request: Request, user: dict) -> list[Any]:
+        """The stored session (empty for a fresh one).
 
         Re-cleaned on load so a session saved before leaked tool-call markup
         was stripped doesn't feed that markup back to the model.
         """
         messages = request.app.state.state.get_session_messages(user["id"])
-        return _prune_session_messages(messages) if messages else messages
+        return _prune_session_messages(messages) if messages else []
 
     def _finish_turn(
         request: Request,
         user: dict,
-        user_cfg: dict[str, Any],
-        question: str,
         result: Any,
+        answer: str,
         charts: dict[str, Any],
     ) -> dict[str, Any]:
-        """Trace, persist and shape one completed turn for the client."""
-        state: UserState = request.app.state.state
-        answer = _final_answer(result)
-        _record_turn(
-            user_cfg, question, result, answer=answer,
-            trace_writer=lambda record: state.append_trace(user["id"], record),
-        )
+        """Persist and shape one completed turn for the client."""
         text, specs = extract_charts(answer, slots=True)
         messages = _prune_session_messages(result.all_messages())
-        state.set_session_messages(user["id"], messages)
+        request.app.state.state.set_session_messages(user["id"], messages)
         return {
             "answer": replace_workout_dumps(text),
             "chart_specs": specs,
@@ -868,126 +894,169 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             "tokens": _messages_token_estimate(messages),
         }
 
+    async def _run_turn(
+        request: Request,
+        user: dict,
+        user_cfg: dict[str, Any],
+        db: ReadOnlyDB,
+        question: str,
+        queue: asyncio.Queue[tuple[str, Any]],
+    ) -> None:
+        """Answer one question, saving and tracing the turn. What happens is
+        put on ``queue`` as (event, payload): ``status`` / ``delta`` /
+        ``narration`` while it works, then one of ``done`` / ``error`` /
+        ``stopped``. It runs as its own task, so a client that disconnects
+        doesn't cost the answer: it is in the history when they come back."""
+        started = time.monotonic()
+        loop = asyncio.get_running_loop()
+        # Figures the chart tool validated during this turn, keyed by SQL.
+        # Per turn, so a figure can never reach another user.
+        charts: dict[str, Any] = {}
+        agent_run: Any = None
+
+        def record(run: Any, **outcome: Any) -> None:
+            """Trace the turn. Losing the trace must not lose the answer."""
+            try:
+                _record_turn(
+                    user_cfg, question, run, seconds=time.monotonic() - started,
+                    trace_writer=lambda r: request.app.state.state.append_trace(user["id"], r),
+                    **outcome,
+                )
+            except Exception:
+                logger.exception("could not trace a turn of user %s", user["id"])
+
+        def on_status(msg: str) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, ("status", {"text": msg}))
+
+        try:
+            agent = _user_agent(
+                request, user, user_cfg, db, charts=charts, on_status=on_status
+            )
+            history = _stamp_history(_stored_history(request, user), db.utc_offset)
+
+            # ``agent.run_stream`` treats the *first* text part as the
+            # final output and stops the graph there, so a model that
+            # narrates before a tool call ("Let me check…") would have
+            # that preamble returned as the whole answer. ``agent.iter``
+            # streams the same text but always runs the graph to
+            # completion, so the real final output is captured.
+            #
+            # Text is forwarded as it arrives. Text in a response that
+            # *also* carries a tool call turns out to be pre-tool
+            # narration, not the answer: the ``narration`` event takes
+            # it back out of the bubble and shows it as the status line.
+            leaked = False
+            async with (
+                asyncio.timeout(_TURN_TIMEOUT_S),
+                agent.iter(
+                    _stamp_now(question, db.utc_offset), message_history=history or None
+                ) as agent_run,
+            ):
+                async for node in agent_run:
+                    if not agent.is_model_request_node(node):
+                        continue
+                    answer = AnswerStream()
+                    shown = narrating = False
+                    async with node.stream(agent_run.ctx) as stream:
+                        async for event in stream:
+                            if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
+                                if shown:
+                                    queue.put_nowait(("narration", {"text": answer.text}))
+                                shown, narrating = False, True
+                                continue
+                            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                                delta = event.part.content
+                            elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                                delta = event.delta.content_delta
+                            else:
+                                continue
+                            if narrating or leaked:
+                                continue
+                            if text := answer.feed(delta):
+                                shown = True
+                                queue.put_nowait(("delta", {"text": text}))
+                    if narrating or leaked:
+                        continue
+                    if text := answer.finish():
+                        queue.put_nowait(("delta", {"text": text}))
+                    # A tool call the model spelled out as text: the
+                    # agent sends the model back to make it for real, and
+                    # whatever it says after that arrives with ``done``.
+                    leaked = answer.leaked
+
+            result = agent_run.result
+            if result is None:
+                raise RuntimeError("agent run finished without a result")
+            final = _final_answer(result)
+            payload = _finish_turn(request, user, result, final, charts)
+        except asyncio.CancelledError:
+            record(agent_run, error="stopped")
+            queue.put_nowait(("stopped", {}))
+            raise
+        except TimeoutError:
+            logger.warning("ask timed out for user %s", user["id"])
+            why = f"It took longer than {_TURN_TIMEOUT_S // 60} minutes."
+            record(agent_run, error=why)
+            queue.put_nowait(("error", {"error": why}))
+        except Exception as exc:  # noqa: BLE001 - a bad question must not crash the server
+            logger.exception("ask failed for user %s", user["id"])
+            record(agent_run, error=_error_text(exc))
+            queue.put_nowait(("error", {"error": _error_text(exc)}))
+        else:
+            record(result, answer=final)
+            queue.put_nowait(("done", payload))
+        finally:
+            db.close()
+
+    async def _stop_turn(request: Request, user: dict) -> bool:
+        """Cancel the user's running turn, if any, and wait until it is gone."""
+        turn = request.app.state.turns.get(user["id"])
+        if turn is None:
+            return False
+        turn.task.cancel()
+        await asyncio.wait([turn.task])
+        return True
+
     @app.post("/ask")
     async def ask(
         body: AskRequest, request: Request, user: dict = Depends(get_user)
     ):
+        """Answer a question, over SSE or as one JSON reply. One turn at a time
+        per account: two would each save the conversation without the other."""
+        turns: dict[int, _Turn] = request.app.state.turns
         user_cfg = _require_llm(request, user)
-        db = _user_readonly(request, user)
-        # Figures the chart tool validated during this turn, keyed by SQL.
-        # Per request, so a figure can never reach another user.
-        charts: dict[str, Any] = {}
+        if user["id"] in turns:
+            raise HTTPException(
+                409, "your previous question is still being answered: wait for it or stop it"
+            )
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        task = asyncio.create_task(_run_turn(
+            request, user, user_cfg, _user_readonly(request, user), body.question, queue
+        ))
+        turns[user["id"]] = _Turn(body.question, task)
+        task.add_done_callback(lambda _: turns.pop(user["id"], None))
 
-        is_streaming = body.stream or (request.headers.get("accept") == "text/event-stream")
+        async def events():
+            while True:
+                event, payload = await queue.get()
+                yield event, payload
+                if event in ("done", "error", "stopped"):
+                    return
 
-        if not is_streaming:
-            try:
-                agent = _user_agent(request, user, user_cfg, db, charts=charts)
-                result = await agent.run(
-                    body.question, message_history=_turn_history(request, user)
-                )
-                return _finish_turn(request, user, user_cfg, body.question, result, charts)
-            except Exception as exc:  # noqa: BLE001 - a bad question must not crash the server
-                logger.exception("ask failed for user %s", user["id"])
-                raise HTTPException(500, f"ask failed: {exc}") from exc
-            finally:
-                db.close()
+        if not (body.stream or request.headers.get("accept") == "text/event-stream"):
+            async for event, payload in events():
+                if event == "done":
+                    return payload
+                if event == "error":
+                    raise HTTPException(500, f"ask failed: {payload['error']}")
+            raise HTTPException(409, "the question was stopped")
 
-        # Streaming path via Server-Sent Events (SSE)
-        import asyncio
-
-        async def event_generator():
-            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-            loop = asyncio.get_running_loop()
-
-            def on_status(msg: str) -> None:
-                loop.call_soon_threadsafe(queue.put_nowait, ("status", {"text": msg}))
-
-            async def runner():
-                try:
-                    agent = _user_agent(
-                        request, user, user_cfg, db, charts=charts, on_status=on_status
-                    )
-                    history = _turn_history(request, user)
-
-                    # ``agent.run_stream`` treats the *first* text part as the
-                    # final output and stops the graph there, so a model that
-                    # narrates before a tool call ("Let me check…") would have
-                    # that preamble returned as the whole answer. ``agent.iter``
-                    # streams the same text but always runs the graph to
-                    # completion, so the real final output is captured.
-                    #
-                    # Text is forwarded as it arrives. Text in a response that
-                    # *also* carries a tool call turns out to be pre-tool
-                    # narration, not the answer: the ``narration`` event takes
-                    # it back out of the bubble and shows it as the status line.
-                    from pydantic_ai.messages import (
-                        PartDeltaEvent,
-                        PartStartEvent,
-                        TextPart,
-                        TextPartDelta,
-                        ToolCallPart,
-                    )
-
-                    leaked = False
-                    async with agent.iter(body.question, message_history=history) as agent_run:
-                        async for node in agent_run:
-                            if not agent.is_model_request_node(node):
-                                continue
-                            answer = AnswerStream()
-                            shown = narrating = False
-                            async with node.stream(agent_run.ctx) as stream:
-                                async for event in stream:
-                                    if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
-                                        if shown:
-                                            await queue.put(("narration", {"text": answer.text}))
-                                        shown, narrating = False, True
-                                        continue
-                                    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
-                                        delta = event.part.content
-                                    elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                                        delta = event.delta.content_delta
-                                    else:
-                                        continue
-                                    if narrating or leaked:
-                                        continue
-                                    if text := answer.feed(delta):
-                                        shown = True
-                                        await queue.put(("delta", {"text": text}))
-                            if narrating or leaked:
-                                continue
-                            if text := answer.finish():
-                                await queue.put(("delta", {"text": text}))
-                            # A tool call the model spelled out as text: the
-                            # agent sends the model back to make it for real, and
-                            # whatever it says after that arrives with ``done``.
-                            leaked = answer.leaked
-
-                        if agent_run.result is None:
-                            raise RuntimeError("agent run finished without a result")
-                        payload = _finish_turn(
-                            request, user, user_cfg, body.question, agent_run.result, charts
-                        )
-                    await queue.put(("done", payload))
-                except Exception as exc:
-                    logger.exception("streaming ask failed for user %s", user["id"])
-                    await queue.put(("error", {"error": str(exc)}))
-                finally:
-                    db.close()
-
-            runner_task = asyncio.create_task(runner())
-            try:
-                while True:
-                    event_type, payload = await queue.get()
-                    yield f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    if event_type in ("done", "error"):
-                        break
-            finally:
-                if not runner_task.done():
-                    runner_task.cancel()
+        async def sse():
+            async for event, payload in events():
+                yield f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
-            event_generator(),
+            sse(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -995,6 +1064,12 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/ask/stop")
+    async def ask_stop(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
+        """Stop the running turn. Nothing of it is kept in the conversation;
+        a change it already made to the training plan stays (and can be undone)."""
+        return {"stopped": await _stop_turn(request, user)}
 
     @app.get("/ask/history")
     def ask_history(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
@@ -1007,8 +1082,11 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         session opens with its summary as a user message; it comes back as a
         ``summary`` item so the client shows a note, not a message the user
         never wrote. ``tokens`` counts what the next turn will actually send
-        (the slimmed session), like the live ask path."""
-        messages = _turn_history(request, user) or []
+        (the slimmed session), like the live ask path. ``pending`` is the
+        question still being answered, if any: it joins the history once done."""
+        # Read before the history: a turn that ends in between is then in it.
+        turn = request.app.state.turns.get(user["id"])
+        messages = _stored_history(request, user)
         history = messages_to_history(messages)
         for item in history:
             if item.get("role") == "user" and item["content"].startswith(_SUMMARY_LABEL):
@@ -1019,13 +1097,16 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
                 item["chart_specs"] = specs
         return {
             "history": history,
+            "pending": turn.question if turn else None,
             "tokens": _messages_token_estimate(messages),
         }
 
     @app.post("/ask/clear")
-    def ask_clear(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
+    async def ask_clear(request: Request, user: dict = Depends(get_user)) -> dict[str, Any]:
         """Start a fresh session: drop the stored conversation so the next ask
-        resumes with no prior context."""
+        resumes with no prior context. A running turn is stopped first, or it
+        would bring the old conversation back when it saves."""
+        await _stop_turn(request, user)
         state: UserState = request.app.state.state
         state.clear_session(user["id"])
         return {"status": "ok"}
@@ -1036,15 +1117,19 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         resumes from a small seed instead of the whole transcript. Called by the
         chat's Compact button — never automatically."""
         user_cfg = _require_llm(request, user)
+        if user["id"] in request.app.state.turns:
+            raise HTTPException(409, "a question is still being answered: wait for it or stop it")
         state: UserState = request.app.state.state
         # Slimmed first, as a turn would send it: the summary model has no use
         # for past reasoning or full tool dumps.
-        messages = _turn_history(request, user) or []
+        messages = _stored_history(request, user)
         if not messages:
             return {"tokens": 0, "unchanged": True}
         db = _user_readonly(request, user)
         try:
-            compacted = compact(_user_agent(request, user, user_cfg, db), messages)
+            compacted = compact(
+                _user_agent(request, user, user_cfg, db), messages, db.utc_offset
+            )
         except Exception as exc:  # noqa: BLE001 - surface model failures
             logger.exception("compact failed for user %s", user["id"])
             raise HTTPException(

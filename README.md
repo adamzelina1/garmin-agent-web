@@ -165,7 +165,7 @@ curl -s -X POST localhost:8000/ask -H "$H" -H 'Content-Type: application/json' \
 | Sync | `POST /sync`, `POST /sync/full`, `POST /sync/detect-start`, `GET /sync/status`, `POST /cron/sync` (uses `GARMIN_CRON_TOKEN`) |
 | Data | `GET /acwr`, `GET /run-acwr`, `GET /zone-paces`, `GET /activities`, `GET /weather` |
 | Training | `GET`/`POST /training/workouts`, `PATCH`/`DELETE /training/workouts/{id}`, `GET`/`PATCH`/`DELETE /training/anchor`, `POST /training/undo` |
-| Agent | `POST /ask` (SSE), `GET /ask/history`, `POST /ask/clear`, `POST /ask/compact`, `POST /ask/chart` |
+| Agent | `POST /ask` (SSE), `GET /ask/history`, `POST /ask/stop`, `POST /ask/clear`, `POST /ask/compact`, `POST /ask/chart` |
 
 ### CLI
 

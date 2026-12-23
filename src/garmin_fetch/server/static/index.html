@@ -1816,6 +1816,70 @@ function setChatBusy(on) {
 // Short spoken updates for screen readers; the streaming text itself is not announced.
 function announce(text) { $("chat-live").textContent = text; }
 
+// The assistant's empty bubble with a status line, added to the chat.
+function thinkingMsg(status) {
+  const msgEl = el("div", "msg assistant");
+  msgEl.appendChild(el("div", "role", "Garmin AI"));
+  const bubbleEl = document.createElement("div");
+  const show = (text) => {
+    bubbleEl.className = "body thinking-bubble";
+    bubbleEl.innerHTML =
+      '<span class="thinking-dots"><span></span><span></span><span></span></span>' +
+      '<span class="status-text"></span>';
+    bubbleEl.querySelector(".status-text").textContent = text;
+    announce(text);
+  };
+  show(status);
+  msgEl.appendChild(bubbleEl);
+  $("chat").appendChild(msgEl);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return { msgEl, bubbleEl, show };
+}
+
+function noAnswer(q, text) {
+  chatNote(text, true);
+  if (!$("question").value) { $("question").value = q; autoResizeQuestion(); }
+}
+
+// The server finishes an answer even when this page lost the connection or was
+// reloaded: wait for it, then show the conversation as saved. Stop ends the wait.
+const PENDING_POLL_MS = 2000;
+async function awaitAnswer(q, status) {
+  const session = sessionSeq;
+  setAsking(true);
+  askAbort = new AbortController();
+  const stop = askAbort.signal;
+  const { msgEl, show } = thinkingMsg(status);
+  try {
+    while (true) {
+      let data = null;
+      try { data = await api("/ask/history", undefined, "GET"); }
+      catch { if (session === sessionSeq) show("Lost the connection to the server. Reconnecting…"); }
+      if (session !== sessionSeq) return;
+      if (stop.aborted) {
+        msgEl.remove();
+        await api("/ask/stop", {}).catch(() => {});
+        chatNote("Stopped.");
+        return;
+      }
+      if (data && !data.pending) {
+        renderHistory(data);
+        const asked = data.history.filter((m) => m.role === "user").pop();
+        if (asked && asked.content === q) announce("Answer ready");
+        else { addMsg("user", q); noAnswer(q, "No answer. Something went wrong, please try again."); }
+        return;
+      }
+      if (data) show("Still working on your answer…");
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, PENDING_POLL_MS);
+        stop.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+    }
+  } finally {
+    if (session === sessionSeq) { askAbort = null; setAsking(false); }
+  }
+}
+
 async function ask() {
   if (asking || chatBusy || $("question").disabled) return;
   const q = $("question").value.trim();
@@ -1826,29 +1890,12 @@ async function ask() {
   $("question").value = "";
   autoResizeQuestion();
 
-  const msgEl = document.createElement("div");
-  msgEl.className = "msg assistant";
-  const roleEl = document.createElement("div");
-  roleEl.className = "role";
-  roleEl.textContent = "Garmin AI";
-  msgEl.appendChild(roleEl);
-
-  const bubbleEl = document.createElement("div");
-  const showThinking = (status) => {
-    bubbleEl.className = "body thinking-bubble";
-    bubbleEl.innerHTML =
-      '<span class="thinking-dots"><span></span><span></span><span></span></span>' +
-      '<span class="status-text"></span>';
-    bubbleEl.querySelector(".status-text").textContent = status;
-    announce(status);
-  };
-  showThinking("Thinking & analyzing your Garmin data…");
-  msgEl.appendChild(bubbleEl);
-  $("chat").appendChild(msgEl);
-  $("chat").scrollTop = $("chat").scrollHeight;
+  const { msgEl, bubbleEl, show: showThinking } =
+    thinkingMsg("Thinking & analyzing your Garmin data…");
 
   let accumulatedText = "";
   let renderTimer = null;
+  let lost = false;
   try {
     const res = await fetch(API + "/ask", {
       method: "POST",
@@ -1932,6 +1979,8 @@ async function ask() {
             finalData = payload;
           } else if (eventType === "error") {
             throw new Error(payload.error || "Agent error");
+          } else if (eventType === "stopped") {
+            throw new Error("It was stopped.");
           }
         }
       }
@@ -1946,7 +1995,7 @@ async function ask() {
         updateTokens(finalData.tokens);
         announce("Answer ready");
       } else {
-        throw new Error("The connection closed before the answer was finished.");
+        throw new TypeError("connection closed");
       }
     } else {
       const data = await res.json();
@@ -1957,18 +2006,24 @@ async function ask() {
   } catch (e) {
     clearTimeout(renderTimer);
     msgEl.remove();
-    // Keep whatever had streamed in so far.
-    if (accumulatedText) addMsg("assistant", accumulatedText);
     if (e.name === "AbortError") {
-      chatNote("Stopped.");
+      // Only the server can stop the answer; closing the connection doesn't.
+      // Not stopped means it had just finished, so it is in the history.
+      const res = await api("/ask/stop", {}).catch(() => ({ stopped: true }));
+      if (res.stopped) {
+        // Keep whatever had streamed in so far.
+        if (accumulatedText) addMsg("assistant", accumulatedText);
+        chatNote("Stopped.");
+      } else lost = true;
+    } else if (e instanceof TypeError) {
+      lost = true;   // a dropped connection; the browser's words for it vary
     } else {
-      // The browser's own words for a dropped connection vary ("network error").
-      const why = e instanceof TypeError ? "Lost the connection to the server." : e.message;
-      chatNote((accumulatedText ? "The answer was cut off. " : "No answer. ") + why, true);
-      if (!$("question").value) { $("question").value = q; autoResizeQuestion(); }
+      if (accumulatedText) addMsg("assistant", accumulatedText);
+      noAnswer(q, (accumulatedText ? "The answer was cut off. " : "No answer. ") + e.message);
     }
     $("chat").scrollTop = $("chat").scrollHeight;
   } finally {
+    if (lost) await awaitAnswer(q, "Lost the connection to the server. Reconnecting…");
     askAbort = null;
     setAsking(false);
     if (!TOUCH) $("question").focus();   // on a phone this would reopen the keyboard
@@ -3938,6 +3993,15 @@ async function loadHistory() {
     $("chat").appendChild(loadErrorNode("your earlier conversation", failed, loadHistory));
     return;
   }
+  renderHistory(data);
+  if (data.pending) {
+    addMsg("user", data.pending);
+    awaitAnswer(data.pending, "Still working on your answer…");
+  }
+}
+
+function renderHistory(data) {
+  $("chat").innerHTML = "";
   for (const m of data.history) {
     if (m.role === "summary") chatNote(COMPACTED_NOTE);
     else addMsg(m.role, m.content, m.chart_specs || [], m.chart_figures || []);
