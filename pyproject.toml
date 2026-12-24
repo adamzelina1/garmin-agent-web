@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Data fetcher for Garmin Connect"
 requires-python = ">=3.14"
 dependencies = [
-    "garminconnect>=0.3.9",
+    "garminconnect>=0.3.23",
     "httpx>=0.28.0",
     "plotly>=6.9.0",
     "psycopg[binary]>=3.2.0",

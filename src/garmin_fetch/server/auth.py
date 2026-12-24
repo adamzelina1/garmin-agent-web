@@ -477,7 +477,8 @@ class AuthService:
             raise AuthError(410, "the MFA session expired or is invalid — please register again")
         client = entry["client"]
         try:
-            # The client_state returned at MFA time is None; resume_login ignores it.
+            # The client that started the login keeps its own pending session, so
+            # resume_login needs no client_state here.
             client.resume_login(None, code)
         except GarminConnectAuthenticationError as exc:
             # Wrong/expired code: keep the session so the user can retry.

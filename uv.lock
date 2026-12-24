@@ -714,7 +714,7 @@ requires-dist = [
     { name = "bcrypt", specifier = ">=5.0.0" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "fastapi", specifier = ">=0.141.1" },
-    { name = "garminconnect", specifier = ">=0.3.9" },
+    { name = "garminconnect", specifier = ">=0.3.23" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "plotly", specifier = ">=6.9.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.0" },
@@ -737,16 +737,17 @@ dev = [
 
 [[package]]
 name = "garminconnect"
-version = "0.3.9"
+version = "0.3.23"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "curl-cffi" },
     { name = "requests" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "ua-generator" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c3/c8/81e2b6e8c9a460809286b7df7a9f98e3cc94f4e02aeefc59c5f34b6740a2/garminconnect-0.3.9.tar.gz", hash = "sha256:890b4b1c6afa9e77f3bdd2ac78a4d69432ac27561338a5b33af42c4d0e407b4e", size = 94554, upload-time = "2026-08-07T13:51:54.165Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/aa/07f65f15b6a395ad73151dd9f9c592b96a82fc0288268025270e77d6ad8d/garminconnect-0.3.23.tar.gz", hash = "sha256:a89746a3ad52b9f5623e52dc88cde3e00e3cad34ec781486560ed1b9faf16b3d", size = 261654, upload-time = "2026-12-24T11:10:37.051Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/38/e43322beee06b8a9707390078af87869e195199ae12011dceecf9605bd33/garminconnect-0.3.9-py3-none-any.whl", hash = "sha256:6fdf8214eb0821e5a86f1ff1920a42a2ef36f04af94ed3d08c46562fd4759163", size = 88525, upload-time = "2026-08-07T13:51:52.654Z" },
+    { url = "https://files.pythonhosted.org/packages/37/c5/e21508ff368820809c1e7c86f71ffa00df0caf247120e02af9ab87cc82a6/garminconnect-0.3.23-py3-none-any.whl", hash = "sha256:d073480a0c79592c5ba0983df7252eaf2a38323b2f3f899dc7c0d8760bab1705", size = 254169, upload-time = "2026-12-24T11:10:35.705Z" },
 ]
 
 [[package]]
