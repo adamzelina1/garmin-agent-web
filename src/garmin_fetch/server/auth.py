@@ -251,9 +251,8 @@ class UserStore:
                 "home_city = NULL, home_country = NULL WHERE id = %s",
                 (user_id,),
             )
-            conn.execute(
-                "DELETE FROM weather_forecast WHERE user_id = %s", (user_id,)
-            )
+            for table in ("weather_forecast", "weather_hourly"):
+                conn.execute(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
 
     def list_auto_sync(self) -> list[dict[str, Any]]:
         """Users who opted into scheduled auto-sync (per-account setting)."""

@@ -763,9 +763,10 @@ class DataFetcher:
 
 
 def refresh_weather_forecast(db: Database, lat: float, lon: float) -> int:
-    """Fetch the next 16 days of daily weather and store it for one user.
+    """Fetch the next 16 days of daily weather, with today and tomorrow hour by
+    hour, and store it for one user.
 
-    Called once per sync so the forecast in the training-plan calendar only
+    Called once per sync so the forecast on the Today and Plan tabs only
     changes when a sync runs (it never hits Open-Meteo on a page view). The
     stored rows are replaced wholesale. Returns the number of rows written, or
     0 when no forecast could be produced (e.g. a location was not configured),
@@ -775,10 +776,11 @@ def refresh_weather_forecast(db: Database, lat: float, lon: float) -> int:
 
     weather = Weather(default_lat=lat, default_lon=lon)
     try:
-        data = weather.query()
+        data = weather.query(today=user_today(user_utc_offset(db)), hourly_days=2)
     except ValueError:
         return 0
     rows: list[dict[str, Any]] = []
+    hours: list[dict[str, Any]] = []
     for day in data.get("days", []):
         rows.append(
             {
@@ -792,7 +794,22 @@ def refresh_weather_forecast(db: Database, lat: float, lon: float) -> int:
                 "fetched_at": _now_iso(),
             }
         )
-    return db.replace_weather_forecast(rows)
+        hourly = day.get("hourly") or {"columns": [], "rows": []}
+        for values in hourly["rows"]:
+            hour = dict(zip(hourly["columns"], values))
+            is_day = hour.get("is_day")
+            hours.append(
+                {
+                    "calendar_date": day["date"],
+                    "hour": int(hour["time"][:2]),
+                    "temp_c": hour.get("temp_c"),
+                    "precip_chance_pct": hour.get("precip_chance_pct"),
+                    "wind_kmh": hour.get("wind_kmh"),
+                    "condition_code": hour.get("condition_code"),
+                    "is_day": None if is_day is None else bool(is_day),
+                }
+            )
+    return db.replace_weather_forecast(rows, hours)
 
 
 def _parse_stored(

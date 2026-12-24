@@ -793,7 +793,8 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         from_date: str | None = None,
         to_date: str | None = None,
     ) -> dict[str, Any]:
-        """The user's stored daily weather forecast (min/max degC, precip, wind).
+        """The user's stored daily weather forecast (min/max degC, precip, wind),
+        with ``hours`` on today and tomorrow (empty on later days).
 
         Populated by the sync worker from Open-Meteo on each sync, so this is
         read-only and never hits an external API on a page view. With no dates
@@ -823,13 +824,24 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         with _user_conn(request, user["id"]) as conn:
             rows = conn.execute(
                 "SELECT calendar_date AS date, temp_max_c, temp_min_c, precip_mm, "
-                "wind_max_kmh, condition_code, source "
+                "wind_max_kmh, condition_code, source, fetched_at "
                 "FROM weather_forecast "
                 "WHERE user_id = %s AND calendar_date >= %s AND calendar_date <= %s "
                 "ORDER BY calendar_date",
                 (user["id"], start.isoformat(), end.isoformat()),
             ).fetchall()
-        return {"days": [dict(r) for r in rows]}
+            hour_rows = conn.execute(
+                "SELECT calendar_date, hour, temp_c, precip_chance_pct, wind_kmh, "
+                "condition_code, is_day FROM weather_hourly "
+                "WHERE user_id = %s AND calendar_date >= %s AND calendar_date <= %s "
+                "ORDER BY calendar_date, hour",
+                (user["id"], start.isoformat(), end.isoformat()),
+            ).fetchall()
+        hours: dict[str, list[dict[str, Any]]] = {}
+        for r in hour_rows:
+            hour = dict(r)
+            hours.setdefault(hour.pop("calendar_date"), []).append(hour)
+        return {"days": [{**r, "hours": hours.get(r["date"], [])} for r in rows]}
 
     # -- ask ------------------------------------------------------------------
 

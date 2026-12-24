@@ -250,6 +250,16 @@
   .wx .facts { margin-left:auto; display:grid; gap:5px; color:var(--muted); font-size:14px; }
   .wx .facts div { display:flex; align-items:center; gap:7px; }
   .wx .facts .ico { width:16px; height:16px; }
+  .wx-hours { display:flex; margin:16px 0 0; padding:14px 0 6px; border-top:1px solid var(--line); overflow-x:auto;
+              scrollbar-width:thin; list-style:none; }
+  .wx-hours li { flex:1 0 46px; display:grid; align-content:start; justify-items:center; gap:5px; font-size:13px; color:var(--muted); }
+  .wx-hours .ico { width:20px; height:20px; color:var(--accent); }
+  .wx-hours b { color:var(--text); font-size:15px; font-weight:600; }
+  .wx-hours .rain { color:var(--swim); }
+  .wx-hours .wind { display:inline-flex; align-items:center; gap:3px; }
+  .wx-hours .wind .ico { width:14px; height:14px; color:inherit; }
+  .wx-hours .next-day { border-left:1px solid var(--line-strong); }
+  .wx-old { margin-top:8px; }
   .load-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap:16px; margin-top:16px; }
   .load-grid > :last-child { grid-column:1 / -1; }
   .readout { display:flex; align-items:baseline; gap:12px; }
@@ -1119,7 +1129,7 @@ async function switchAppTab(which) {
   $("tab-plan").classList.toggle("hidden", which !== "plan");
   $("tab-settings").classList.toggle("hidden", which !== "settings");
   tabStale = false;   // opening a tab loads it fresh
-  loadedDay = fmt(new Date());
+  loadedHour = hourKey();
   // Charts drawn while the chat was hidden had no width to measure.
   if (which === "chat") document.querySelectorAll(".chartbox.js-plotly-plot").forEach((c) => Plotly.Plots.resize(c));
   if (which === "today") loadToday();
@@ -1165,6 +1175,7 @@ const ICONS = {
   strength: '<path d="M6.5 6v12M3 9v6M17.5 6v12M21 9v6M6.5 12h11"/>',
   other: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M5 5l1.7 1.7M17.3 17.3L19 19M5 19l1.7-1.7M17.3 6.7L19 5"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>',
   cloudSun: '<path d="M8 3v1.5M3 8.5h1.5M4.2 4.7l1.1 1.1M11.8 4.7l-1.1 1.1M5.5 11A3.2 3.2 0 1 1 11 7.5"/><path d="M9 20a4 4 0 0 1-.3-8 5.5 5.5 0 0 1 10.5 1.3A3.4 3.4 0 0 1 18.5 20z"/>',
   cloud: '<path d="M7 19a4.7 4.7 0 0 1-.4-9.4 6.3 6.3 0 0 1 12 1.6A4 4 0 0 1 18 19z"/>',
   fog: '<path d="M7 14a4 4 0 0 1-.3-8 5.5 5.5 0 0 1 10.5 1.3A3.4 3.4 0 0 1 17 14zM4 17.5h16M7 21h10"/>',
@@ -2080,7 +2091,8 @@ function fmtTime(iso) {
 const SYNC_WATCH_MS = 60000;
 let seenSyncAt = null;   // finish time of the last sync on screen; null = not checked yet
 let tabStale = false;    // a sync finished since the open tab was loaded
-let loadedDay = "";      // the date the open tab was loaded on
+let loadedHour = "";     // the date and hour the open tab was loaded in
+const hourKey = () => fmt(new Date()) + " " + new Date().getHours();
 
 function noteSync(s) {
   const at = s.last_sync_at || "";
@@ -2096,7 +2108,7 @@ function noteSync(s) {
 function reloadStaleTab() {
   if (!tabStale || dragWorkout || document.querySelector(".modal-bg:not(.hidden)")) return;
   tabStale = false;
-  loadedDay = fmt(new Date());
+  loadedHour = hourKey();
   hideCardTip(true);
   const tab = tabFromHash();
   if (tab === "today") loadToday();
@@ -2105,7 +2117,7 @@ function reloadStaleTab() {
 
 async function watchSync() {
   if (!token || document.hidden) return;
-  if (loadedDay && loadedDay !== fmt(new Date())) tabStale = true;   // left open overnight
+  if (loadedHour && loadedHour !== hourKey()) tabStale = true;   // the day or the forecast's hours moved on
   if (await refreshStatus()) pollStatus();
 }
 
@@ -2774,7 +2786,7 @@ async function loadTodayPlan() {
   }
 
   week.replaceChildren(el("div", "card-head", el("div", "", el("h3", "", "This week"))));
-  renderTodayWeather(wxByDate[today]);
+  renderTodayWeather(wxByDate[today], wxByDate[fmt(addDays(now, 1))]);
   if (anchor.error) {
     week.appendChild(loadErrorNode("your weekly target", anchor.error, loadTodayPlan));
     return;
@@ -2839,17 +2851,47 @@ function upNextNode(workouts, wxByDate) {
   return box;
 }
 
-function renderTodayWeather(wx) {
+// The hours worth going out in: from now to 22:00, and once few of those are
+// left, tomorrow morning too.
+function upcomingHours(wx, tomorrow) {
+  const from = Math.max(6, new Date().getHours());
+  const hours = wx.hours.filter((h) => h.hour >= from && h.hour <= 22);
+  if (hours.length >= 6 || !tomorrow) return hours;
+  return hours.concat(tomorrow.hours.filter((h) => h.hour >= 6 && h.hour <= 12)
+    .map((h, i) => (i ? h : { ...h, weekday: parseISO(tomorrow.date).toLocaleDateString("en-US", { weekday: "short" }) })));
+}
+
+function hourNode(h) {
+  const cond = wxCondition(h.condition_code);
+  const dark = h.is_day === false && Number(h.condition_code) <= 2;
+  const name = dark && Number(h.condition_code) === 2 ? "cloud" : dark ? "moon" : cond.icon;
+  const li = el("li", h.weekday ? "next-day" : "",
+    el("span", "", (h.weekday ? h.weekday + " " : "") + String(h.hour).padStart(2, "0")));
+  if (name) {
+    const pic = icon(name);
+    pic.title = cond.label;
+    li.append(pic, el("span", "sr-only", cond.label));
+  }
+  li.appendChild(el("b", "", wxDeg(h.temp_c)));
+  if (h.precip_chance_pct >= 10) li.appendChild(el("span", "rain", [Math.round(h.precip_chance_pct) + "%", el("span", "sr-only", " chance of rain")]));
+  if (h.wind_kmh >= WINDY_KMH) li.appendChild(el("span", "wind", [icon("wind"), String(Math.round(h.wind_kmh)), el("span", "sr-only", " km/h wind")]));
+  return li;
+}
+
+const WINDY_KMH = 30;                    // wind is only worth a line from here
+const WX_OLD_MS = 2 * 60 * 60 * 1000;    // syncs refresh the forecast hourly; past this, say how old it is
+const wxDeg = (v) => (v == null ? "–" : (Math.round(v) < 0 ? "−" : "") + Math.abs(Math.round(v)) + "\u00B0");
+
+function renderTodayWeather(wx, tomorrow) {
   const box = $("today-weather");
   box.innerHTML = "";
   box.classList.toggle("hidden", !wx);
   if (!wx) return;
   const cond = wxCondition(wx.condition_code);
-  const deg = (v) => (v == null ? "–" : (Math.round(v) < 0 ? "−" : "") + Math.abs(Math.round(v)) + "\u00B0");
   const row = el("div", "wx");
   if (cond.icon) row.appendChild(icon(cond.icon));
   row.appendChild(el("div", "", [
-    el("div", "temp", [deg(wx.temp_max_c), el("span", "", deg(wx.temp_min_c))]),
+    el("div", "temp", [wxDeg(wx.temp_max_c), el("span", "", wxDeg(wx.temp_min_c))]),
     el("div", "muted", cond.label),
   ]));
   const facts = el("div", "facts", el("div", "", [icon("drop"),
@@ -2857,6 +2899,16 @@ function renderTodayWeather(wx) {
   if (wx.wind_max_kmh != null) facts.appendChild(el("div", "", [icon("wind"), Math.round(wx.wind_max_kmh) + " km/h"]));
   row.appendChild(facts);
   box.appendChild(row);
+  const hours = upcomingHours(wx, tomorrow);
+  if (hours.length) {
+    const strip = el("ul", "wx-hours", hours.map(hourNode));
+    strip.tabIndex = 0;   // scrolls sideways, so the keyboard has to reach it
+    strip.setAttribute("aria-label", "Hourly forecast");
+    box.appendChild(strip);
+  }
+  if (new Date() - new Date(wx.fetched_at) > WX_OLD_MS) {
+    box.appendChild(el("p", "muted wx-old", "Forecast from " + fmtTime(wx.fetched_at)));
+  }
 }
 
 // Redraw a box without dropping keyboard focus: the control with the same

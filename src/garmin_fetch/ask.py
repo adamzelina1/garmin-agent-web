@@ -1582,7 +1582,7 @@ class Weather:
         "wind_speed_10m_max": "wind_max_kmh",
         "weather_code": "condition_code",
     }
-    #: Added when a single day is asked for.
+    #: Added for the first ``hourly_days`` days, or a single day asked for.
     _HOURLY_ALIASES = {
         "temperature_2m": "temp_c",
         "apparent_temperature": "feels_like_c",
@@ -1590,6 +1590,7 @@ class Weather:
         "precipitation_probability": "precip_chance_pct",
         "wind_speed_10m": "wind_kmh",
         "weather_code": "condition_code",
+        "is_day": "is_day",
     }
 
     def __init__(
@@ -1631,14 +1632,15 @@ class Weather:
         lat: float | None = None,
         lon: float | None = None,
         today: date | None = None,
+        hourly_days: int = 0,
     ) -> dict[str, Any]:
         """Return per-day weather for ``date_start``..``date_end`` (inclusive).
 
         Up to ``PAST_DAYS`` back and ``FORECAST_DAYS`` ahead comes from the
         forecast endpoint (one request, a range may span today); older ranges
         from the historical archive. With no dates the forecast from today
-        onward is returned. A single day also gets ``hourly`` values, in the
-        location's local time. Raises
+        onward is returned. The first ``hourly_days`` days, and a single day
+        always, also carry ``hourly`` values in the location's local time. Raises
         ``ValueError`` with a model-facing message on invalid input. ``today``
         is the user's date (default: the machine's).
         """
@@ -1671,6 +1673,8 @@ class Weather:
             "timezone": "auto",
         }
         if start == end:
+            hourly_days = 1
+        if hourly_days:
             params["hourly"] = ",".join(self._HOURLY_ALIASES)
         forecast_end = today + timedelta(days=self.FORECAST_DAYS - 1)
         if end > forecast_end:
@@ -1707,8 +1711,10 @@ class Weather:
                 for field, alias in self._FIELD_ALIASES.items():
                     series = daily.get(field) or []
                     row[alias] = series[i] if i < len(series) else None
+                if len(days) < hourly_days:
+                    row["hourly"] = self._hourly(body.get("hourly") or {}, day)
                 days.append(row)
-        out: dict[str, Any] = {
+        return {
             "source": "historical" if url == self.ARCHIVE_URL else "forecast",
             "location": {"lat": lat, "lon": lon},
             "days": days,
@@ -1717,9 +1723,6 @@ class Weather:
                 f"Request covered {start.isoformat()}..{end.isoformat()}."
             ),
         }
-        if start == end:
-            out["hourly"] = self._hourly(body.get("hourly") or {}, start.isoformat())
-        return out
 
     def _hourly(self, hourly: dict[str, Any], day: str) -> dict[str, Any]:
         """``day``'s hours as columns + rows, without fields that have no

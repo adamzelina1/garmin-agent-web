@@ -124,7 +124,7 @@ The UI has four tabs:
 | Tab | What's there |
 | --- | --- |
 | **Chat** | Streaming conversation with the agent, with charts drawn inline where the answer places them. The whole conversation is kept per account and resumes on reload; **Compact** replaces it with a summary (shown as a note) and **New chat** starts over. A meter shows the context size. |
-| **Today** | Today's workout with its steps, the next few days, the week's minutes against its target, the weather and running form (cadence drift, cadence, ground contact). Below are the training load ratio (ACWR) and running load ratio with their history, and pace by heart-rate zone. |
+| **Today** | Today's workout with its steps, the next few days, the week's minutes against its target, the weather with the hours ahead and running form (cadence drift, cadence, ground contact). Below are the training load ratio (ACWR) and running load ratio with their history, and pace by heart-rate zone. |
 | **Plan** | **Week** view: where the week sits in the season (week N of M, days to the goal), the week's minutes against its target, a bar per week of the season, drag-and-drop workouts with the forecast, and planned → actual under each completed one. **8 weeks** view: a list of the next eight weeks. **Edit goal** edits the goal and its weekly targets. |
 | **Settings** | **Garmin sync**: **Sync now**, **Sync and rebuild** (full re-parse), scheduled sync and the date to fetch history from (with **Find my first day**). **Garmin account**: re-link the Garmin login. **Coach**: the athlete profile (free-text background about you, such as diet or injuries), training principles (rules the agent must follow) and reasoning effort. **Home location** and **Data to skip**. |
 
@@ -270,6 +270,7 @@ Every data table is keyed by `(user_id, …)` and has `FORCE ROW LEVEL SECURITY`
 | `user_profile`, `gear`, `devices` | Profile snapshots, current gear with totals, current devices |
 | `derived_metrics` | `(calendar_date, metric)` rows for ACWR, run ACWR, cadence drift and zone paces. Replaced each sync. |
 | `weather_forecast` | Stored daily Open-Meteo forecast, refreshed each sync |
+| `weather_hourly` | Today's and tomorrow's forecast hour by hour, for the Today tab. Not visible to the agent. |
 | `training_goal` | The account's one goal: title, sport, season start date, target date, distance and target time |
 | `training_week` | Per-week targets (minutes, deload flag) keyed by Monday |
 | `training_workout` | Dated workouts with a headline HR zone, structured steps (each with a duration and an HR zone) and a status (`planned`, `completed`, `partial`, `skipped` or `missed`) |
