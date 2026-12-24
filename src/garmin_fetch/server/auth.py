@@ -508,7 +508,8 @@ class AuthService:
         """Store the verified credentials + fresh tokens and mark the bind good.
 
         Any sync error/backoff on the account belonged to the previous
-        credentials, so it is cleared. Fails if a newer signup for the same
+        credentials, so it is cleared. A signup (no ``garmin_email``, which only
+        a re-link passes) also turns on scheduled syncs. Fails if a newer signup for the same
         email replaced the account while this login was in flight.
         """
         if not self.store.confirm(user_id):
@@ -523,6 +524,8 @@ class AuthService:
         self.store.set_sync_status(
             user_id, error=None, fail_count=0, rate_limit_until=None
         )
+        if garmin_email is None:   # a signup, not a re-link
+            self.store.set_config(user_id, auto_sync=True)
 
     # -- login ----------------------------------------------------------------
 

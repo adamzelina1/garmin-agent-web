@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 _BACKOFF_BASE_MIN = 30
 _BACKOFF_CAP_MIN = 480  # 8 hours
+
+#: How far back a new account's first sync reaches. Garmin is asked per day and
+#: data type, so a year is already ~40 minutes; Settings can go further back.
+_FIRST_SYNC_YEARS = 1
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -62,6 +66,8 @@ class SyncManager:
         self._lock = threading.Lock()
         self._running: set[int] = set()
         self._queued: set[int] = set()
+        #: What each running sync is doing, for the UI: {what, step, steps}.
+        self._progress: dict[int, dict[str, Any]] = {}
         self._scheduler = BackgroundScheduler(daemon=True)
 
     def start(self) -> None:
@@ -98,6 +104,15 @@ class SyncManager:
         with self._lock:
             return user_id in self._running or user_id in self._queued
 
+    def progress(self, user_id: int) -> dict[str, Any] | None:
+        """What the account's running sync is doing; None before it starts."""
+        with self._lock:
+            return self._progress.get(user_id)
+
+    def _set_progress(self, user_id: int, what: str, step: int, steps: int) -> None:
+        with self._lock:
+            self._progress[user_id] = {"what": what, "step": step, "steps": steps}
+
     def enqueue(
         self, user_id: int, force_reparse: bool = False, uploads_only: bool = False
     ) -> bool:
@@ -125,6 +140,7 @@ class SyncManager:
         finally:
             with self._lock:
                 self._running.discard(user_id)
+                self._progress.pop(user_id, None)
 
     def sync_user(
         self, user_id: int, *, force_reparse: bool = False, **options: Any
@@ -154,9 +170,23 @@ class SyncManager:
             # account. Empty -> the server-level default (or resume-from-last).
             sync_cfg["start_date"] = user["sync_start_date"]
         try:
+            if (
+                user["last_sync_at"] is None
+                and not sync_cfg["start_date"]
+                and not options.get("types") and not options.get("start")
+            ):
+                self._set_progress(user_id, "looking for your first day", 0, 1)
+                found = self._first_start(user_id, fetcher)
+                if found:
+                    sync_cfg["start_date"] = found
+                # The probe may have refreshed the tokens, and a client drops its
+                # password once logged in, so the sync logs in with a new one.
+                self._save_tokens(user, fetcher, token_string)
+                fetcher, token_string = self._fetcher_for(self.store.get(user_id))
             counts = sync_data(
                 config=sync_cfg, db=db, fetcher=fetcher,
-                full_reparse=force_reparse, **options,
+                full_reparse=force_reparse,
+                progress=lambda *at: self._set_progress(user_id, *at), **options,
             )
             self._save_tokens(user, fetcher, token_string)
             self.store.confirm(user_id)  # Garmin bind now known-good
@@ -183,6 +213,21 @@ class SyncManager:
             return None
         finally:
             db.close()
+
+    def _first_start(self, user_id: int, fetcher: DataFetcher) -> str | None:
+        """Pick and save the start date of an account that never synced.
+
+        The first day of its Garmin history, at most ``_FIRST_SYNC_YEARS`` back;
+        None (nothing saved) when Garmin has no data for it yet. Saving it lets a
+        first sync that is cut short continue from the same date.
+        """
+        found = detect_history_start(fetcher, max_years=_FIRST_SYNC_YEARS)
+        if found is None:
+            return None
+        start = max(found, date.today() - timedelta(days=365 * _FIRST_SYNC_YEARS))
+        self.store.set_config(user_id, sync_start_date=start.isoformat())
+        logger.info("first sync for user %s starts at %s", user_id, start)
+        return start.isoformat()
 
     def _fetcher_for(self, user: dict[str, Any]) -> tuple[DataFetcher, str]:
         """A Garmin client for the account plus the token string it started with."""

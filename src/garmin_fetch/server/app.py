@@ -370,6 +370,14 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
 
     # -- auth -----------------------------------------------------------------
 
+    def start_first_sync(request: Request, result: dict[str, Any]) -> dict[str, Any]:
+        """Begin downloading the history of an account that just got linked."""
+        if "token" in result:
+            user = request.app.state.auth.current_user(result["token"])
+            if user["last_sync_at"] is None:
+                request.app.state.sync.enqueue(user["id"])
+        return result
+
     @app.post("/auth/register")
     def register(body: RegisterRequest, request: Request) -> dict[str, Any]:
         auth: AuthService = request.app.state.auth
@@ -377,12 +385,12 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
             raise HTTPException(403, "sign-ups are disabled on this server")
         _limit(signup_limit, _client_ip(request), "sign-up attempts")
         _limit(signup_total, "all", "sign-ups on this server right now")
-        return auth.register(
+        return start_first_sync(request, auth.register(
             email=body.email,
             password=body.password,
             garmin_email=body.garmin_email,
             garmin_password=body.garmin_password,
-        )
+        ))
 
     @app.post("/auth/register/mfa")
     def register_mfa(body: RegisterMFARequest, request: Request) -> dict[str, Any]:
@@ -391,7 +399,9 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         response of ``POST /auth/register``."""
         auth: AuthService = request.app.state.auth
         _limit(mfa_limit, _client_ip(request), "verification attempts")
-        return auth.confirm_mfa(challenge=body.challenge, code=body.code)
+        return start_first_sync(
+            request, auth.confirm_mfa(challenge=body.challenge, code=body.code)
+        )
 
     @app.post("/auth/login")
     def login(body: LoginRequest, request: Request) -> dict[str, Any]:
@@ -543,6 +553,7 @@ def create_app(cfg: dict[str, Any] | None = None) -> FastAPI:
         row = store.get(user["id"]) or {}
         return {
             "running": request.app.state.sync.is_running(user["id"]),
+            "progress": request.app.state.sync.progress(user["id"]),
             "last_sync_at": row.get("last_sync_at"),
             "sync_error": row.get("sync_error"),
             "rate_limit_until": row.get("rate_limit_until"),

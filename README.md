@@ -111,9 +111,11 @@ With an existing database, set `GARMIN_ADMIN_DB_URL` to a superuser DSN: the
 server creates any missing role and locks down `set_config` at every start.
 
 Then open the page and register. Signup logs into Garmin once to verify your
-credentials and asks for a verification code if Garmin requires one. In
-**Settings**, choose how far back to fetch (without a start date, daily data
-begins today), then press **Sync now**.
+credentials and asks for a verification code if Garmin requires one. The first
+sync then starts by itself: it finds the first day of your Garmin history,
+fetches up to the last 12 months (about 40 minutes for a full year; a banner
+shows the progress) and scheduled syncs are on from then. For older history, set
+an earlier date in **Settings**.
 
 ## Using the app
 
@@ -291,7 +293,7 @@ Per-account settings live in the `users` table and are edited from the UI.
 | `GARMIN_AUTO_SYNC` | Server-wide switch for scheduled syncs, off unless set to `1`. Accounts also have to turn on their own toggle in Settings. |
 | `GARMIN_ACTIVITY_FREEZE_DAYS` | Trailing days re-scanned for new, edited or deleted activities (default 7) |
 | `GARMIN_LOCAL_USER_ID` | Account the CLI tools act on, with its stored Garmin login and settings (default 1) |
-| `GARMIN_START_DATE` | Default first day to back-fill; each account can set its own |
+| `GARMIN_START_DATE` | Default first day to back-fill, instead of detecting it on an account's first sync; each account can set its own |
 | `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | Server-wide LLM. `openai` covers any OpenAI-compatible endpoint, including Ollama; `gemini` is also supported. |
 | `LLM_REASONING_EFFORT` | Default reasoning effort (`low`, `medium` or `high`; `high` if unset), which each account can override |
 | `COMPOSE_FILE`, `GARMIN_DOMAIN`, `OSRS_DOMAIN` | Production only, see [Deployment](#deployment) |

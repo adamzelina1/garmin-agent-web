@@ -885,6 +885,7 @@ def sync_data(
     parse: bool = True,
     full_reparse: bool = False,
     uploads_only: bool = False,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, int]:
     """Incremental sync of one or more data types from Garmin into Postgres.
 
@@ -913,6 +914,9 @@ def sync_data(
     from raw, ignoring the incremental ``parsed_at`` markers — useful after a
     parser bug fix to rebuild the typed tables.
 
+    ``progress`` is called with (what, step, steps) as each data type, the
+    activities and the final parse begin.
+
     """
     offset = user_utc_offset(db)
     today = user_today(offset)
@@ -928,6 +932,12 @@ def sync_data(
     refreshed: list[str] = []
     #: What ended the fetching early (a rate limit, usually).
     stopped: Exception | None = None
+    steps = len(selected_types) + 2   # + activities, parsing
+
+    def report(what: str, step: int) -> None:
+        if progress is not None:
+            progress(what, step, steps)
+
     try:
         fetcher.login()
         try:
@@ -938,7 +948,8 @@ def sync_data(
                 upload, datetime.fromisoformat(seen) if seen else None, now
             )
             logger.info("last device upload: %s (captured up to: %s)", upload, captured)
-            for data_type in selected_types:
+            for step, data_type in enumerate(selected_types, 1):
+                report(data_type.name.replace("_", " "), step)
                 refetch_key = _REFETCH_FROM_KEY + data_type.name
                 refetch_from = db.get_state(refetch_key)
                 stale = _stale_dates(
@@ -970,6 +981,7 @@ def sync_data(
             if upload is not None:
                 db.set_state(_UPLOAD_SEEN_KEY, upload.isoformat())
             if include_activities:
+                report("activities", steps - 1)
                 act_start = _resolve_activity_start(db, configured_start, freeze_days, end)
                 synced = fetcher.fetch_activities(act_start, end, db)
                 counts["activities"] = synced["new"]
@@ -995,6 +1007,7 @@ def sync_data(
             logger.warning("fetching stopped early, parsing what is stored: %s", exc)
             stopped = exc
         if parse:
+            report("processing", steps)
             try:
                 _parse_stored(
                     db, selected_types, counts, refreshed, today=today,
