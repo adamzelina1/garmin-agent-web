@@ -250,9 +250,8 @@
   .wx .facts { margin-left:auto; display:grid; gap:5px; color:var(--muted); font-size:14px; }
   .wx .facts div { display:flex; align-items:center; gap:7px; }
   .wx .facts .ico { width:16px; height:16px; }
-  .wx-hours { display:flex; margin:16px 0 0; padding:14px 0 6px; border-top:1px solid var(--line); overflow-x:auto;
-              scrollbar-width:thin; list-style:none; }
-  .wx-hours li { flex:1 0 46px; display:grid; align-content:start; justify-items:center; gap:5px; font-size:13px; color:var(--muted); }
+  .wx-hours { display:flex; margin:16px 0 0; padding:14px 0 0; border-top:1px solid var(--line); list-style:none; }
+  .wx-hours li { flex:1 1 0; min-width:0; display:grid; align-content:start; justify-items:center; gap:5px; font-size:13px; color:var(--muted); }
   .wx-hours .ico { width:20px; height:20px; color:var(--accent); }
   .wx-hours b { color:var(--text); font-size:15px; font-weight:600; }
   .wx-hours .rain { color:var(--swim); }
@@ -2852,13 +2851,30 @@ function upNextNode(workouts, wxByDate) {
 }
 
 // The hours worth going out in: from now to 22:00, and once few of those are
-// left, tomorrow morning too.
+// left, tomorrow morning too. At most WX_COLS columns, so the strip always fits
+// its card: when there are more hours than that, a column covers two or three.
+const WX_COLS = 6;
 function upcomingHours(wx, tomorrow) {
   const from = Math.max(6, new Date().getHours());
-  const hours = wx.hours.filter((h) => h.hour >= from && h.hour <= 22);
-  if (hours.length >= 6 || !tomorrow) return hours;
-  return hours.concat(tomorrow.hours.filter((h) => h.hour >= 6 && h.hour <= 12)
-    .map((h, i) => (i ? h : { ...h, weekday: parseISO(tomorrow.date).toLocaleDateString("en-US", { weekday: "short" }) })));
+  const today = wx.hours.filter((h) => h.hour >= from && h.hour <= 22);
+  const next = today.length < WX_COLS && tomorrow ? tomorrow.hours.filter((h) => h.hour >= 6 && h.hour <= 11) : [];
+  const step = Math.ceil((today.length + next.length) / WX_COLS);
+  const morning = hourBlocks(next, step);
+  if (morning.length) morning[0].weekday = parseISO(tomorrow.date).toLocaleDateString("en-US", { weekday: "short" });
+  return hourBlocks(today, step).concat(morning);
+}
+
+// One entry per `step` hours: the first hour's time and temperature with the
+// worst conditions, rain chance and wind of the block, so no wet hour is hidden.
+function hourBlocks(hours, step) {
+  const blocks = [];
+  for (let i = 0; i < hours.length; i += step) {
+    const block = hours.slice(i, i + step);
+    const worst = (key) => Math.max(...block.map((h) => h[key]));
+    blocks.push({ ...block[0], condition_code: worst("condition_code"),
+      precip_chance_pct: worst("precip_chance_pct"), wind_kmh: worst("wind_kmh") });
+  }
+  return blocks;
 }
 
 function hourNode(h) {
@@ -2902,7 +2918,6 @@ function renderTodayWeather(wx, tomorrow) {
   const hours = upcomingHours(wx, tomorrow);
   if (hours.length) {
     const strip = el("ul", "wx-hours", hours.map(hourNode));
-    strip.tabIndex = 0;   // scrolls sideways, so the keyboard has to reach it
     strip.setAttribute("aria-label", "Hourly forecast");
     box.appendChild(strip);
   }
