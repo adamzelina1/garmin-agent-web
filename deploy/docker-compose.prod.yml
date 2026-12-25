@@ -22,6 +22,7 @@ services:
     environment:
       GARMIN_DOMAIN: ${GARMIN_DOMAIN:?set GARMIN_DOMAIN in .env}
       OSRS_DOMAIN: ${OSRS_DOMAIN:?set OSRS_DOMAIN in .env}
+      OPLETACKY_DOMAIN: ${OPLETACKY_DOMAIN:?set OPLETACKY_DOMAIN in .env}
     ports:
       - "80:80"
       - "443:443"

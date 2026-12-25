@@ -25,3 +25,20 @@
 		flush_interval -1
 	}
 }
+
+# opletacky.sk (github.com/adamzelina1/opletacky-web), a separate project on this server. Its container
+# opletacky-web joins this project's Docker network; the domain comes from OPLETACKY_DOMAIN in the server's .env.
+{$OPLETACKY_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	# The first admin account can only be created through an SSH tunnel, never over the internet.
+	@firstadmin path /api/users/first-register*
+	respond @firstadmin 403
+	request_body {
+		max_size 30MB
+	}
+	reverse_proxy opletacky-web:3000
+}
