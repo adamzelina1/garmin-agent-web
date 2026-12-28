@@ -1,12 +1,26 @@
 #!/bin/sh
-# Tell DuckDNS this server's current public IP (DuckDNS reads it from the request).
+# Tell DuckDNS this server's current public address.
 # Runs as root via duckdns.timer every 5 minutes. Installed to /usr/local/bin by
-# deploy/install.sh. Both inputs stay on the server, never in git:
-#   /etc/duckdns/domain   the subdomain, e.g. "myname" for myname.duckdns.org
-#   /etc/duckdns/token    the DuckDNS account token (mode 600)
+# deploy/install.sh. The inputs stay on the server, never in git:
+#   /etc/duckdns/domain     the subdomain, e.g. "myname" for myname.duckdns.org
+#   /etc/duckdns/token      the DuckDNS account token (mode 600)
+#   /etc/duckdns/ipv6-only  optional empty file: publish only the IPv6 address. For
+#                           DS-Lite connections, where no IPv4 port can be forwarded.
+#                           To drop an IPv4 address already published, call DuckDNS
+#                           once with clear=true.
 set -e
 DOMAIN=$(cat /etc/duckdns/domain)
 TOKEN=$(cat /etc/duckdns/token)
-RESULT=$(curl -fsS --max-time 20 "https://www.duckdns.org/update?domains=${DOMAIN}&token=${TOKEN}&ip=")
+if [ -e /etc/duckdns/ipv6-only ]; then
+    # The stable address on the default interface, not a temporary or expiring one.
+    DEV=$(ip -6 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+    IP6=$(ip -6 -o addr show dev "$DEV" scope global -temporary -deprecated \
+        | awk '$4 ~ /^[23]/ { sub("/.*", "", $4); print $4; exit }')
+    [ -n "$IP6" ] || { echo "duckdns: no public IPv6 address" >&2; exit 1; }
+    ADDRESS="ipv6=${IP6}"
+else
+    ADDRESS="ip="    # empty: DuckDNS uses the address the request comes from
+fi
+RESULT=$(curl -fsS --max-time 20 "https://www.duckdns.org/update?domains=${DOMAIN}&token=${TOKEN}&${ADDRESS}")
 echo "duckdns: ${RESULT}"
 [ "$RESULT" = "OK" ]
