@@ -39,7 +39,13 @@ DONE_STATUSES = frozenset({"completed", "partial"})
 #: of ``{kind, duration_sec, ...}`` intervals (e.g. warm-up, threshold,
 #: recovery); each step's intensity target is its HR zone, and the workout's
 #: own ``target_hr_zone`` is the headline zone the plan shows on its card.
-STEP_KINDS = ("warmup", "steady", "work", "recovery", "cooldown", "rest")
+#: ``strides`` is a whole block in one step, the walk or jog back after each
+#: stride included. It has no HR zone: a stride ends before the heart rate
+#: catches up.
+STEP_KINDS = ("warmup", "steady", "work", "recovery", "strides", "cooldown", "rest")
+
+#: The step kinds of a run that go without an HR zone.
+_UNZONED_KINDS = frozenset({"strides", "rest"})
 
 #: Hard backstops so a runaway edit can't bloat a single workout row.
 _MAX_STEPS = 50
@@ -138,6 +144,8 @@ def _normalize_steps(value: Any) -> str | None:
             step["label"] = label[:_MAX_STEP_TEXT]
         hr = _text(raw.get("target_hr_zone"))
         if hr:
+            if kind == "strides":
+                raise ValueError(f"Step {i} is strides, which have no heart-rate zone")
             step["target_hr_zone"] = hr
         steps.append(step)
     return json.dumps(steps, ensure_ascii=False) if steps else None
@@ -145,8 +153,8 @@ def _normalize_steps(value: Any) -> str | None:
 
 def _require_steps(activity_type: Any, steps: Any) -> None:
     """Raise ``ValueError`` unless the workout has at least one step and
-    every non-rest step of a run carries an HR zone (so the run's distance
-    can be estimated from its steps at the learned zone paces)."""
+    every step of a run except strides and rest carries an HR zone (so the
+    run's distance can be estimated from its steps at the learned zone paces)."""
     parsed = _parse_steps(steps)
     if not parsed:
         raise ValueError("The workout needs at least one step")
@@ -154,7 +162,7 @@ def _require_steps(activity_type: Any, steps: Any) -> None:
         return
     missing = [
         i for i, step in enumerate(parsed, start=1)
-        if step.get("kind") != "rest"
+        if step.get("kind") not in _UNZONED_KINDS
         and not is_hr_target(step.get("target_hr_zone"))
     ]
     if missing:
@@ -164,7 +172,7 @@ def _require_steps(activity_type: Any, steps: Any) -> None:
         )
         raise ValueError(
             f"{which} a target heart-rate zone, such as Z2 or 140-150. In a run, "
-            "only rest steps can go without one."
+            "only strides and rest steps can go without one."
         )
 
 

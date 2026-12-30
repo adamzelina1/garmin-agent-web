@@ -32,6 +32,7 @@
           --text:#eceff4; --muted:#a3acba; --accent:#c9d6f7; --on-accent:#151a26;
           --ok:#4cc38a; --warn:#e5a13a; --err:#f2777a;
           --z1:#8a94a6; --z2:#4a90e8; --z3:#1f9e78; --z4:#d18a1f; --z5:#e0506a;
+          --strides:repeating-linear-gradient(90deg, var(--text) 0 2px, var(--line-strong) 2px 5px);
           --run:#ee8a62; --cycle:#43bfb0; --swim:#58b4e6; --strength:#b795ec; --other:#cdb765;
           --font:"Barlow", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
           --display:"Barlow Semi Condensed", "Barlow", system-ui, sans-serif;
@@ -192,6 +193,7 @@
   .profile i.z3 { height:62%; background:var(--z3); }
   .profile i.z4 { height:81%; background:var(--z4); }
   .profile i.z5 { height:100%; background:var(--z5); }
+  .profile i.strides { height:62%; background:var(--strides); }
   .profile.mini { height:24px; gap:1px; margin-top:9px; border-bottom:0; }
   .profile.mini i { border-radius:1.5px 1.5px 0 0; }
   .profile.flat { height:32px; }
@@ -201,7 +203,7 @@
   .step-line .dot { width:9px; height:9px; border-radius:2px; background:var(--line-strong); flex:none; }
   .dot.z1 { background:var(--z1) !important; } .dot.z2 { background:var(--z2) !important; }
   .dot.z3 { background:var(--z3) !important; } .dot.z4 { background:var(--z4) !important; }
-  .dot.z5 { background:var(--z5) !important; }
+  .dot.z5 { background:var(--z5) !important; } .dot.strides { background:var(--strides) !important; }
   .step-line .dur { min-width:44px; font-weight:600; }
   .step-line .zone { color:var(--muted); margin-left:auto; }
   .step-reps { display:flex; gap:12px; align-items:center; }
@@ -2180,6 +2182,7 @@ const STEP_KINDS = [
   ["steady", "Steady"],
   ["work", "Work"],
   ["recovery", "Recovery"],
+  ["strides", "Strides"],
   ["cooldown", "Cool-down"],
   ["rest", "Rest"],
 ];
@@ -3062,7 +3065,12 @@ function stepZone(s) {
   return m ? Number(m[1]) : null;
 }
 
-const zoneClass = (s) => { const z = stepZone(s); return z ? "z" + z : ""; };
+// Strides have no zone, so they get a striped mark of their own.
+const zoneClass = (s) => {
+  if (s.kind === "strides") return "strides";
+  const z = stepZone(s);
+  return z ? "z" + z : "";
+};
 
 // The workout's shape: one bar per step, width = its share of the time,
 // height and colour = its heart-rate zone.
@@ -3325,14 +3333,25 @@ function addStepRow(step) {
     kind.appendChild(o);
   }
   kind.value = s.kind || "steady";
-  kind.addEventListener("change", updateStepsTotal);
   row.appendChild(kind);
 
-  stepInput(row, "st-label", "Label", "text", "Label (optional)", s.label || "").maxLength = 80;
+  const label = stepInput(row, "st-label", "Label", "text", "", s.label || "");
+  label.maxLength = 80;
   stepInput(row, "st-min", "Minutes", "number", "0", sec != null ? Math.floor(sec / 60) : "");
   stepInput(row, "st-sec", "Seconds", "number", "0", sec != null ? sec % 60 : "");
 
-  stepInput(row, "st-hr", "Heart-rate zone", "text", "Z2", s.target_hr_zone || "");
+  const hr = stepInput(row, "st-hr", "Heart-rate zone", "text", "", s.target_hr_zone || "");
+
+  // Strides take no zone, and their label says how many to run.
+  const syncKind = () => {
+    const strides = kind.value === "strides";
+    if (strides) hr.value = "";
+    hr.disabled = strides;
+    hr.placeholder = strides ? "none" : "Z2";
+    label.placeholder = strides ? "6 × 20 s strides" : "Label (optional)";
+  };
+  syncKind();
+  kind.addEventListener("change", () => { syncKind(); updateStepsTotal(); });
 
   const del = document.createElement("button");
   del.type = "button";
@@ -3447,7 +3466,7 @@ async function savePlan() {
     fail("Step " + (long + 1) + " is longer than a day. Check its minutes.", rows[long].querySelector(".st-min"));
     return;
   }
-  const unzoned = run ? body.steps.findIndex((s) => s.kind !== "rest" && !s.target_hr_zone) : -1;
+  const unzoned = run ? body.steps.findIndex((s) => !["strides", "rest"].includes(s.kind) && !s.target_hr_zone) : -1;
   if (unzoned >= 0) {
     fail("Step " + (unzoned + 1) + " needs a heart-rate zone (Z1 to Z5).", rows[unzoned].querySelector(".st-hr"));
     return;

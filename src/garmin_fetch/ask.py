@@ -317,10 +317,12 @@ _COLUMN_DOCS: dict[str, dict[str, str]] = {
             "JSON function) of the session's segments (warm-up/work/"
             "recovery/cool-down, intervals, strides, ...); at least one on "
             "every workout; stored as "
-            "{kind: warmup/steady/work/recovery/cooldown/rest, duration_sec, "
-            "label?, target_hr_zone?}; target_hr_zone is set on every non-rest "
-            "run step; label is a short segment name (no duration/rep). "
-            "Intervals are written out one step per rep. "
+            "{kind: warmup/steady/work/recovery/strides/cooldown/rest, duration_sec, "
+            "label?, target_hr_zone?}; target_hr_zone is set on every "
+            "run step except strides and rest; label is a short segment name "
+            "(no duration/rep). Intervals are written out one step per rep; "
+            "a strides block is ONE step, its walk/jog recoveries included, "
+            "with the reps in its label ('6 × 20 s strides'). "
             "When WRITING via training_apply pass a friendly `duration` "
             "string ('15m', '90s', '1:30') instead of seconds"
         ),
@@ -442,7 +444,9 @@ _TRAINING_BULLET = """\
   is my week going?" — and `training_apply` to change it. Prescribe every run
   and rep by time, never by distance — in workouts, titles and chat alike
   (`60 min Z2`, `4x4 min Z5`; not `12 km easy` or `1 km repeats`); km is only
-  an estimate shown beside the time. A day without a
+  an estimate shown beside the time. Strides (15-30 s, fast but relaxed, full
+  recovery) are part of the run: plan them as one `strides` step, never only in
+  the description; hill sprints and longer reps are intervals. A day without a
   workout IS a rest day: never plan, title or describe a rest workout — leave
   the day empty (to rest a planned day, delete its workout). To show a plan in chat, embed
   `<plan_table />` (or `<plan_table from="YYYY-MM-DD" to="YYYY-MM-DD" />`) —

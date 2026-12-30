@@ -160,12 +160,12 @@ class ConfigRequest(BaseModel):
 class WorkoutStep(BaseModel):
     """One interval in a structured workout.
 
-    ``kind`` is the step role (warmup/steady/work/recovery/cooldown/rest) and a
+    ``kind`` is the step role (warmup/steady/work/recovery/strides/cooldown/rest) and a
     positive duration is required — use the friendly ``duration`` string
     (``"15m"``, ``"90s"``, ``"1:30"``) or a plain number of minutes, or
     ``duration_sec`` (whole seconds, the form steps are read back in).
     Intervals are written out step by step; the intensity target is an HR
-    zone (required on every non-rest run step).
+    zone (required on every run step except strides and rest; strides take none).
     """
 
     kind: str = "steady"

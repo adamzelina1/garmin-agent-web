@@ -317,9 +317,13 @@ def is_hr_target(text: Any) -> bool:
 
 def _step_pace(step: dict[str, Any], paces: dict[str, Any] | None) -> float | None:
     """A step's pace: its HR zone's learned pace (a zone range like 'Z1-Z2'
-    averages the zones)."""
+    averages the zones). A strides block is priced at the Z1 pace, about what
+    short fast runs and the walk or jog back between them average out to."""
     if not paces:
         return None
+    if step.get("kind") == "strides":
+        z1 = paces["zones"].get(1)
+        return z1["pace_min_km"] if z1 else None
     zones = [
         z for z in parse_hr_zone(step.get("target_hr_zone"), paces.get("floors"))
         if z in paces["zones"]
@@ -342,7 +346,8 @@ def estimate_run_km(
     """Distance of a planned run from its steps: sum of time / pace.
 
     Each step is priced at its HR zone's learned pace (validation guarantees
-    a zone on every non-rest run step); ``rest`` steps cover no distance. None
+    a zone on every run step but strides, priced at the Z1 pace, and ``rest``,
+    which covers no distance). None
     when a step can't be priced: no zone paces stored yet, or none learned for
     that step's zone.
     """

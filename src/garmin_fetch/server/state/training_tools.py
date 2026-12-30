@@ -45,7 +45,10 @@ class _StrictSpec(_Spec):
 
 class Step(_StrictSpec):
     """One segment of a workout. Intervals are written out step by step
-    (4x4 = work, recovery, work, recovery, work, recovery, work)."""
+    (4x4 = work, recovery, work, recovery, work, recovery, work). Strides are
+    the exception: the whole block is ONE ``strides`` step whose duration is
+    reps x (stride + the walk or jog back), about 90 s per rep (6 x 20 s =
+    '9m'), with the reps in its label and no target_hr_zone."""
 
     kind: Literal[STEP_KINDS] = "steady"
     duration: str | float | None = Field(
@@ -54,7 +57,10 @@ class Step(_StrictSpec):
     duration_sec: int | None = Field(
         None, description="whole seconds — the form a read returns; send `duration` instead"
     )
-    label: str | None = Field(None, description="1-2 words naming the segment; never digits or times")
+    label: str | None = Field(None, description=(
+        "1-2 words naming the segment; never digits or times, except on a "
+        "strides step, where it gives the reps: '6 × 20 s strides'"
+    ))
     target_hr_zone: str | None = Field(None, description=_HR_ZONE)
 
 
@@ -89,8 +95,8 @@ class WorkoutEdit(_Spec):
         None,
         description=(
             "ordered segments; REQUIRED (at least one) when creating — a single steady "
-            "step for a plain run. Every non-rest step of a RUN needs target_hr_zone "
-            "(e.g. 'Z2'); intensity is set by HR zone only, never by pace"
+            "step for a plain run. Every step of a RUN except strides and rest needs "
+            "target_hr_zone (e.g. 'Z2'); intensity is set by HR zone only, never by pace"
         ),
     )
 
